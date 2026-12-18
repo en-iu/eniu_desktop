@@ -1402,6 +1402,7 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            crate::dock_menu::close_active_menu();
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut st = cloned.borrow_mut();

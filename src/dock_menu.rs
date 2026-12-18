@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadCursorW, RegisterClassExW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW, RegisterClassExW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, ASFW_ANY,
     CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -40,6 +40,10 @@ const PAD_DIP: f32 = 8.0;
 
 static MENU_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 
+thread_local! {
+    static ACTIVE_MENU: RefCell<Option<Rc<RefCell<MenuState>>>> = const { RefCell::new(None) };
+}
+
 pub fn is_menu_open() -> bool {
     MENU_HWND_RAW.load(Ordering::Relaxed) != 0
 }
@@ -50,6 +54,32 @@ pub fn active_menu_hwnd() -> Option<HWND> {
         Some(HWND(raw as *mut c_void))
     } else {
         None
+    }
+}
+
+/// Immediately closes and destroys any currently open Dock context menu so at most one exists.
+pub fn close_active_menu() {
+    let prev = ACTIVE_MENU.with(|slot| slot.borrow_mut().take());
+    if let Some(prev_rc) = prev {
+        let prev_hwnd = {
+            let mut st = prev_rc.borrow_mut();
+            st.done = true;
+            st.hwnd
+        };
+        if !prev_hwnd.is_invalid() {
+            let _ = MENU_HWND_RAW.compare_exchange(
+                prev_hwnd.0 as isize,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            unsafe {
+                if IsWindow(prev_hwnd).as_bool() {
+                    let _ = KillTimer(prev_hwnd, MENU_TIMER_ID);
+                    let _ = DestroyWindow(prev_hwnd);
+                }
+            }
+        }
     }
 }
 
@@ -70,7 +100,6 @@ struct MenuState {
     origin: POINT,
     hover: Option<usize>,
     selected_cmd: u32,
-    activated: bool,
     opened_at: Instant,
     done: bool,
     surface: LayeredSurface,
@@ -87,6 +116,9 @@ pub fn show_glass_context_menu(
     if entries.is_empty() {
         return 0;
     }
+
+    // Enforce strictly single context menu: dismiss any existing menu before opening a new one
+    close_active_menu();
 
     let mut row_rects = Vec::with_capacity(entries.len());
     let mut y = PAD_DIP + 2.0;
@@ -136,7 +168,6 @@ pub fn show_glass_context_menu(
         origin: POINT { x: 0, y: 0 },
         hover: None,
         selected_cmd: 0,
-        activated: false,
         opened_at: Instant::now(),
         done: false,
         surface: LayeredSurface::new(),
@@ -211,6 +242,7 @@ pub fn show_glass_context_menu(
         st.paint();
     }
 
+    ACTIVE_MENU.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&state)));
     MENU_HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
     unsafe {
         let fg = GetForegroundWindow();
@@ -255,12 +287,30 @@ pub fn show_glass_context_menu(
             DispatchMessageW(&msg);
         }
     }
-    MENU_HWND_RAW.store(0, Ordering::Relaxed);
+
+    ACTIVE_MENU.with(|slot| {
+        let is_self = slot
+            .borrow()
+            .as_ref()
+            .map(|cur| Rc::ptr_eq(cur, &state))
+            .unwrap_or(false);
+        if is_self {
+            *slot.borrow_mut() = None;
+        }
+    });
+    let _ = MENU_HWND_RAW.compare_exchange(
+        hwnd.0 as isize,
+        0,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 
     let result = state.borrow().selected_cmd;
     unsafe {
-        let _ = KillTimer(hwnd, MENU_TIMER_ID);
-        let _ = DestroyWindow(hwnd);
+        if IsWindow(hwnd).as_bool() {
+            let _ = KillTimer(hwnd, MENU_TIMER_ID);
+            let _ = DestroyWindow(hwnd);
+        }
     }
     result
 }
@@ -401,9 +451,7 @@ unsafe extern "system" fn menu_wnd_proc(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
             if let Ok(mut st) = cloned.try_borrow_mut() {
-                if active {
-                    st.activated = true;
-                } else if st.opened_at.elapsed().as_millis() >= 180 {
+                if !active && st.opened_at.elapsed().as_millis() >= 180 {
                     st.done = true;
                 }
             }
@@ -412,7 +460,7 @@ unsafe extern "system" fn menu_wnd_proc(
         WM_TIMER => {
             if wparam.0 == MENU_TIMER_ID {
                 if let Ok(mut st) = cloned.try_borrow_mut() {
-                    if !st.activated && st.opened_at.elapsed().as_millis() >= 220 {
+                    if st.opened_at.elapsed().as_millis() >= 180 {
                         let ldown = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
                         let rdown = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
                         if ldown || rdown {
