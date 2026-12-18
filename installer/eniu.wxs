@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+
+  <Product Id="*"
+           Name="eniu"
+           Language="2052"
+           Codepage="936"
+           Version="1.0.0"
+           Manufacturer="eniu"
+           UpgradeCode="7C4A2F9E-8E51-4D2B-A961-2C6F9D814E10">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="eniu 桌面美化与灵动岛"
+             Comments="eniu Windows Desktop Enhancer"
+             Manufacturer="eniu" />
+
+    <MajorUpgrade DowngradeErrorMessage="系统中已安装更高版本的 [ProductName]，安装程序将退出。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="EniuIcon" SourceFile="..\assets\eniu.ico" />
+    <Property Id="ARPPRODUCTICON" Value="EniuIcon" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="立即启动 eniu" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <!-- Gracefully close running eniu.exe during install / upgrade / uninstall -->
+    <util:CloseApplication Id="CloseEniuApp"
+                           Target="eniu.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="eniu">
+          <Directory Id="FILEGRIDFOLDER" Name="file_grid" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="eniu" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B5D3E1A4-92C6-4F18-9A73-4E81C6B0F231" Win64="yes">
+        <File Id="EniuExe"
+              Name="eniu.exe"
+              Source="..\target\release\eniu.exe"
+              KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Pre-create <install_dir>\file_grid and grant standard Users write permission -->
+    <DirectoryRef Id="FILEGRIDFOLDER">
+      <Component Id="FileGridDirectory" Guid="C8F1A427-6D9E-43B0-8E25-19A7F30C5D82" Win64="yes">
+        <CreateFolder>
+          <util:PermissionEx User="Users" GenericAll="yes" />
+        </CreateFolder>
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcutComp" Guid="D1E9B842-3C7F-4A16-B590-82D4E71A6C93" Win64="yes">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="eniu"
+                  Description="eniu 桌面美化"
+                  Target="[INSTALLFOLDER]eniu.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="EniuIcon" />
+        <RemoveFolder Id="RemoveProgramsFolder" On="uninstall" />
+        <RemoveRegistryValue Root="HKCU"
+                             Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                             Name="eniu" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\eniu"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcutComp" Guid="E4A6C915-7B28-4D93-9F04-65C1B82E7A04" Win64="yes">
+        <Shortcut Id="DesktopShortcut"
+                  Name="eniu"
+                  Description="eniu 桌面美化"
+                  Target="[INSTALLFOLDER]eniu.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="EniuIcon" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\eniu"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="eniu" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="FileGridDirectory" />
+      <ComponentRef Id="StartMenuShortcutComp" />
+      <ComponentRef Id="DesktopShortcutComp" />
+    </Feature>
+
+    <!-- Launch eniu.exe after finish when checkbox is checked -->
+    <CustomAction Id="LaunchEniuApp"
+                  FileKey="EniuExe"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
+
+    <!-- Custom InstallDir UI (skips empty license dialog for clean install UX) -->
+    <UI Id="EniuInstallUI">
+      <UIRef Id="WixUI_InstallDir" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">1</Publish>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchEniuApp">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+    </UI>
+    <UIRef Id="WixUI_ErrorProgressText" />
+
+  </Product>
+</Wix>

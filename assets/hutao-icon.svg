@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <rect x="8" y="8" width="1008" height="1008" rx="224" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="16"/>
+  <g stroke="#000000" stroke-width="15" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Boo Tao plump silhouette with tiny stubby arms & curling tail -->
+    <path d="M 527 208
+             C 394 206, 324 294, 309 415
+             C 282 426, 258 440, 260 462
+             C 262 484, 282 496, 306 495
+             C 316 616, 388 696, 510 722
+             C 574 736, 606 774, 572 830
+             C 624 816, 656 766, 644 714
+             C 636 680, 624 656, 644 614
+             C 656 588, 670 568, 682 558
+             C 712 574, 744 568, 748 538
+             C 752 514, 738 498, 722 486
+             C 748 368, 704 210, 527 208 Z"/>
+    <!-- Cute right-arm inward tuck crease -->
+    <path d="M 682 558 C 676 554, 671 550, 667 546"/>
+    <!-- Left cheerful squinting arc eye -->
+    <path d="M 396 352 C 408 326, 450 328, 461 360"/>
+    <!-- Right cheerful squinting arc eye -->
+    <path d="M 571 384 C 584 360, 625 364, 636 398"/>
+    <!-- Playful cheeky curved smile -->
+    <path d="M 444 405 C 468 446, 534 452, 573 427"/>
+    <!-- Cheeky little tongue peeking out -->
+    <path d="M 515 443 C 512 490, 569 492, 563 434"/>
+    <!-- Minimalist tongue crease -->
+    <path d="M 538 442 L 543 461" stroke-width="11"/>
+  </g>
+</svg>

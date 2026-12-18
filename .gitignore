@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.d
+
+# Packaged installers & compiled binaries
+/dist/
+*.msi
+*.exe
+*.wixobj
+*.wixpdb
+*.cab
+
+# Local runtime data & temporary files
+file_grid/
+config.json
+taskbar_recovery.json
+crash.log
+*.log
+*.tmp
+
+# Editor / IDE / OS files
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+Thumbs.db
+desktop.ini
+.DS_Store
