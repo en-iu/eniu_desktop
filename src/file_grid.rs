@@ -173,10 +173,6 @@ impl FileGridWindow {
         Ok(Self { hwnd, state })
     }
 
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
-    }
-
     pub fn is_visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }

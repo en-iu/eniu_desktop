@@ -44,10 +44,6 @@ thread_local! {
     static ACTIVE_MENU: RefCell<Option<Rc<RefCell<MenuState>>>> = const { RefCell::new(None) };
 }
 
-pub fn is_menu_open() -> bool {
-    MENU_HWND_RAW.load(Ordering::Relaxed) != 0
-}
-
 pub fn active_menu_hwnd() -> Option<HWND> {
     let raw = MENU_HWND_RAW.load(Ordering::Relaxed);
     if raw != 0 {

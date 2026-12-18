@@ -119,7 +119,6 @@ struct DockState {
     animating: bool,
     last_tick: Instant,
     summoned: bool,
-    summoned_at: Option<Instant>,
     file_grid_open: bool,
 
     // Drag state
@@ -165,7 +164,6 @@ impl DockWindow {
             animating: false,
             last_tick: Instant::now(),
             summoned: false,
-            summoned_at: None,
             file_grid_open: false,
             pressed_index: None,
             press_pos_dip: (0.0, 0.0),
@@ -225,10 +223,6 @@ impl DockWindow {
         }
 
         Ok(Self { hwnd, state })
-    }
-
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
     }
 
     pub fn set_config_and_items(&self, config: DockConfig, items: Vec<DockItem>) {
@@ -307,11 +301,6 @@ impl DockWindow {
             return false;
         }
         st.summoned = !st.summoned;
-        st.summoned_at = if st.summoned {
-            Some(Instant::now())
-        } else {
-            None
-        };
         st.apply_z_order();
         st.recompute_layout_and_paint();
         st.summoned
@@ -321,21 +310,13 @@ impl DockWindow {
         let mut st = self.state.borrow_mut();
         if st.summoned {
             st.summoned = false;
-            st.summoned_at = None;
             st.apply_z_order();
         }
     }
 
+    #[cfg(test)]
     pub fn is_summoned(&self) -> bool {
         self.state.borrow().summoned
-    }
-
-    pub fn is_within_summon_grace(&self) -> bool {
-        self.state
-            .borrow()
-            .summoned_at
-            .map(|t| t.elapsed().as_millis() < 450)
-            .unwrap_or(false)
     }
 
     pub fn file_grid_anchor_rect(&self) -> RECT {
@@ -1110,6 +1091,7 @@ impl DockState {
 
 #[allow(clippy::too_many_arguments)]
 fn run_dock_context_menu(
+    dock_state: Rc<RefCell<DockState>>,
     gfx: Rc<GraphicsEngine>,
     material: DockMaterial,
     bar_rect: RECT,
@@ -1202,6 +1184,13 @@ fn run_dock_context_menu(
         _ => None,
     };
     if let Some(act) = action {
+        // User selected an explicit action on the context menu -> dismiss summoned topmost state
+        if let Ok(mut st) = dock_state.try_borrow_mut() {
+            if st.summoned {
+                st.summoned = false;
+                st.apply_z_order();
+            }
+        }
         (on_action.borrow_mut())(act);
     }
 }
@@ -1512,7 +1501,17 @@ unsafe extern "system" fn wnd_proc(
                 let hit = st.hit_test(x * inv, y * inv);
                 st.prepare_context_menu(hit)
             };
-            run_dock_context_menu(gfx, material, bar_rect, item, pinned_count, fg_rect, edge, cb);
+            run_dock_context_menu(
+                Rc::clone(&cloned),
+                gfx,
+                material,
+                bar_rect,
+                item,
+                pinned_count,
+                fg_rect,
+                edge,
+                cb,
+            );
             return LRESULT(0);
         }
         WM_DROPFILES => {

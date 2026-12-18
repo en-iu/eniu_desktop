@@ -818,29 +818,6 @@ unsafe extern "system" fn host_wnd_proc(
                                 island.clear_app(&fg_key);
                             }
                         }
-                        let is_own = crate::dock_menu::is_menu_open()
-                            || app
-                                .dock
-                                .as_ref()
-                                .map(|d| d.hwnd() == fg_hwnd)
-                                .unwrap_or(false)
-                            || app
-                                .file_grid
-                                .as_ref()
-                                .map(|g| g.hwnd() == fg_hwnd)
-                                .unwrap_or(false)
-                            || app
-                                .island
-                                .as_ref()
-                                .map(|i| i.hwnd() == fg_hwnd)
-                                .unwrap_or(false);
-                        if !is_own {
-                            if let Some(dock) = &app.dock {
-                                if dock.is_summoned() && !dock.is_within_summon_grace() {
-                                    dock.dismiss_summon();
-                                }
-                            }
-                        }
                         if let Some(fg) = &app.file_grid {
                             if let Some(dock) = &app.dock {
                                 dock.set_file_grid_open(fg.is_visible());
