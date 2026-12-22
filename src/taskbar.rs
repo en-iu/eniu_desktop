@@ -1,23 +1,36 @@
-use crate::config::{atomic_write, taskbar_recovery_path, TaskbarConfig};
+use crate::config::{app_data_dir, atomic_write, install_dir, taskbar_recovery_path, TaskbarConfig};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, BOOL, COLORREF, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcessId, GetProcessTimes, OpenEventW, OpenProcess,
+    QueryFullProcessImageNameW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetLayeredWindowAttributes, GetPropW,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, RemovePropW,
-    SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
-    GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNA, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetLayeredWindowAttributes, GetPropW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+    RemovePropW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindowAsync, UnhookWindowsHookEx, GWL_EXSTYLE, HOOKPROC,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNA,
+    WH_CALLWNDPROC, WM_APP, WM_NULL, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 const OWNER_MARK: &[u16] = &[
@@ -52,6 +65,425 @@ const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
 
+const TAP_SHARED_MAGIC: u32 = 0x454E_4955;
+const TAP_SHARED_VERSION: u32 = 2;
+const WM_TAP_APPLY: u32 = WM_APP + 0x55;
+const MAX_TAP_THREADS: usize = 8;
+
+pub const TASKBAR_GUARD_FLAG: &str = "--taskbar-guard";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn taskbar_guard_stop_event_name(parent_pid: u32) -> Vec<u16> {
+    format!("Local\\Eniu.TaskbarGuard.Stop.{}\0", parent_pid)
+        .encode_utf16()
+        .collect()
+}
+
+/// Immediately and unconditionally restores all Windows taskbar windows to a visible,
+/// non-auto-hidden, opaque state. Safe to invoke on normal exit, Rust panic hooks,
+/// Win32 unhandled exception filters, and from the `--taskbar-guard` watchdog process.
+pub fn emergency_restore_taskbar_visible() {
+    set_auto_hide(false);
+    let (_, set_wca) = load_wca_procs();
+    for hwnd in find_explorer_taskbars() {
+        force_show_taskbar_window(hwnd);
+        if let Some(set_fn) = set_wca {
+            let mut accent = AccentPolicy {
+                accent_state: ACCENT_DISABLED,
+                ..Default::default()
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: WCA_ACCENT_POLICY,
+                pv_data: (&mut accent as *mut AccentPolicy).cast::<c_void>(),
+                cb_data: std::mem::size_of::<AccentPolicy>(),
+            };
+            unsafe {
+                let _ = set_fn(hwnd, &mut data);
+            }
+        }
+    }
+    let mut tap = TapClient::new();
+    tap.set_transparent(false, true);
+    let _ = fs::remove_file(taskbar_recovery_path());
+}
+
+/// Ultra-lightweight watchdog entry point (`eniu.exe --taskbar-guard <parent_pid>`).
+/// Only runs while the taskbar is actively hidden. Blocks in the kernel waiting for either
+/// the stop event (taskbar shown / normal exit) or parent process death (crash / hard kill).
+/// If the parent dies unexpectedly, immediately restores the taskbar to visible and exits.
+pub fn run_taskbar_guard(args: &[String]) {
+    let Some(parent_pid) = args.first().and_then(|s| s.parse::<u32>().ok()) else {
+        return;
+    };
+    if parent_pid == 0 {
+        return;
+    }
+
+    let parent_handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) } {
+        Ok(h) => h,
+        Err(_) => {
+            emergency_restore_taskbar_visible();
+            return;
+        }
+    };
+
+    let stop_name = taskbar_guard_stop_event_name(parent_pid);
+    let stop_event = unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0),
+            false,
+            PCWSTR(stop_name.as_ptr()),
+        )
+        .ok()
+    };
+
+    // Trim guard working set to < 1 MB immediately; WaitForMultipleObjects uses 0% CPU.
+    unsafe {
+        let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+
+    let should_restore = if let Some(ev) = stop_event {
+        let handles = [parent_handle, ev];
+        let waited = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        unsafe {
+            let _ = CloseHandle(ev);
+        }
+        waited == WAIT_OBJECT_0
+    } else {
+        let waited = unsafe { WaitForSingleObject(parent_handle, INFINITE) };
+        waited == WAIT_OBJECT_0
+    };
+
+    unsafe {
+        let _ = CloseHandle(parent_handle);
+    }
+
+    if should_restore {
+        emergency_restore_taskbar_visible();
+    }
+}
+
+#[repr(C)]
+struct TapSharedState {
+    magic: AtomicU32,
+    version: AtomicU32,
+    desired_transparent: AtomicU32,
+    owner_pid: AtomicU32,
+    tap_hwnds: [AtomicIsize; MAX_TAP_THREADS],
+    applied_counts: [AtomicU32; MAX_TAP_THREADS],
+    last_hr: AtomicU32,
+    stage: AtomicU32,
+}
+
+struct TapClient {
+    explorer_pid: u32,
+    mapping: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    failed_pid: u32,
+    last_sent_pid: u32,
+    last_sent_transparent: Option<bool>,
+}
+
+impl TapClient {
+    fn new() -> Self {
+        Self {
+            explorer_pid: 0,
+            mapping: HANDLE::default(),
+            view: MEMORY_MAPPED_VIEW_ADDRESS::default(),
+            failed_pid: 0,
+            last_sent_pid: 0,
+            last_sent_transparent: None,
+        }
+    }
+
+    fn close_shared(&mut self) {
+        unsafe {
+            if !self.view.Value.is_null() {
+                let _ = UnmapViewOfFile(self.view);
+                self.view = MEMORY_MAPPED_VIEW_ADDRESS::default();
+            }
+            if !self.mapping.is_invalid() {
+                let _ = CloseHandle(self.mapping);
+                self.mapping = HANDLE::default();
+            }
+        }
+        self.explorer_pid = 0;
+    }
+
+    fn ensure_shared(&mut self, explorer_pid: u32) -> Option<&TapSharedState> {
+        if explorer_pid == 0 {
+            return None;
+        }
+        if self.explorer_pid != explorer_pid || self.view.Value.is_null() {
+            self.close_shared();
+            let name: Vec<u16> = format!("Local\\Eniu.TaskbarTap.v4.{}\0", explorer_pid)
+                .encode_utf16()
+                .collect();
+            unsafe {
+                let mapping = CreateFileMappingW(
+                    HANDLE(-1isize as *mut c_void),
+                    None,
+                    PAGE_READWRITE,
+                    0,
+                    std::mem::size_of::<TapSharedState>() as u32,
+                    PCWSTR(name.as_ptr()),
+                )
+                .ok()?;
+                let view = MapViewOfFile(
+                    mapping,
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    std::mem::size_of::<TapSharedState>(),
+                );
+                if view.Value.is_null() {
+                    let _ = CloseHandle(mapping);
+                    return None;
+                }
+                let st = &*(view.Value as *const TapSharedState);
+                st.magic.store(TAP_SHARED_MAGIC, Ordering::Release);
+                st.version.store(TAP_SHARED_VERSION, Ordering::Release);
+                self.explorer_pid = explorer_pid;
+                self.mapping = mapping;
+                self.view = view;
+            }
+        }
+        Some(unsafe { &*(self.view.Value as *const TapSharedState) })
+    }
+
+    fn collect_live_hwnds(st: &TapSharedState) -> Vec<HWND> {
+        let mut out = Vec::new();
+        for slot in &st.tap_hwnds {
+            let raw = slot.load(Ordering::Acquire);
+            if raw != 0 {
+                let h = HWND(raw as *mut c_void);
+                if unsafe { IsWindow(h).as_bool() } {
+                    out.push(h);
+                }
+            }
+        }
+        out
+    }
+
+    fn set_transparent(&mut self, transparent: bool, synchronous_restore: bool) {
+        let Some((tray_hwnd, explorer_pid, tray_tid)) = find_xaml_tray() else {
+            return;
+        };
+        let failed_pid = self.failed_pid;
+        let already_same = self.last_sent_pid == explorer_pid
+            && self.last_sent_transparent == Some(transparent)
+            && !synchronous_restore;
+
+        let mut hwnds = {
+            let Some(st) = self.ensure_shared(explorer_pid) else {
+                return;
+            };
+            let live = Self::collect_live_hwnds(st);
+            if already_same && !live.is_empty() {
+                return;
+            }
+            let my_pid = unsafe { GetCurrentProcessId() };
+            st.owner_pid.store(my_pid, Ordering::Release);
+            st.desired_transparent
+                .store(if transparent { 1 } else { 0 }, Ordering::Release);
+            live
+        };
+
+        if hwnds.is_empty() && transparent && failed_pid != explorer_pid {
+            let injected = inject_tap_dll(tray_hwnd, explorer_pid, tray_tid);
+            if injected {
+                if let Some(st) = self.ensure_shared(explorer_pid) {
+                    hwnds = Self::collect_live_hwnds(st);
+                }
+            }
+            if hwnds.is_empty() {
+                // Prevent repeated synchronous UI-thread waits if TAP did not bind on this Explorer PID
+                self.failed_pid = explorer_pid;
+            }
+        }
+
+        if !hwnds.is_empty() {
+            self.last_sent_pid = explorer_pid;
+            self.last_sent_transparent = Some(transparent);
+        }
+
+        for tap_hwnd in hwnds {
+            unsafe {
+                if synchronous_restore && !transparent {
+                    let mut _res = 0usize;
+                    let _ = SendMessageTimeoutW(
+                        tap_hwnd,
+                        WM_TAP_APPLY,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        600,
+                        Some(&mut _res),
+                    );
+                } else {
+                    let _ = PostMessageW(tap_hwnd, WM_TAP_APPLY, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn diagnostics(&mut self) -> (u32, u32, u32, isize) {
+        let Some((_, explorer_pid, _)) = find_xaml_tray() else {
+            return (0, 0, 0, 0);
+        };
+        let Some(st) = self.ensure_shared(explorer_pid) else {
+            return (0, 0, 0, 0);
+        };
+        let total_applied: u32 = st
+            .applied_counts
+            .iter()
+            .map(|c| c.load(Ordering::Acquire))
+            .sum();
+        let first_hwnd = Self::collect_live_hwnds(st)
+            .first()
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        (
+            st.stage.load(Ordering::Acquire),
+            total_applied,
+            st.last_hr.load(Ordering::Acquire),
+            first_hwnd,
+        )
+    }
+}
+
+impl Drop for TapClient {
+    fn drop(&mut self) {
+        self.close_shared();
+    }
+}
+
+fn find_xaml_tray() -> Option<(HWND, u32, u32)> {
+    let tray_cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    let bridge_cls: Vec<u16> = "Windows.UI.Composition.DesktopWindowContentBridge\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let tray = FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null()).ok()?;
+        let has_xaml =
+            FindWindowExW(tray, HWND::default(), PCWSTR(bridge_cls.as_ptr()), PCWSTR::null())
+                .is_ok();
+        if !has_xaml {
+            return None;
+        }
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(tray, Some(&mut pid));
+        if pid == 0 || tid == 0 {
+            return None;
+        }
+        Some((tray, pid, tid))
+    }
+}
+
+fn locate_source_tap_dll() -> Option<PathBuf> {
+    let name = "eniu_taskbar_tap.dll";
+    let mut cur = install_dir();
+    for _ in 0..5 {
+        let cand = cur.join(name);
+        if cand.exists() {
+            return Some(cand);
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+    None
+}
+
+fn stage_tap_dll() -> Option<PathBuf> {
+    let src = locate_source_tap_dll()?;
+    let cache_dir = app_data_dir();
+    let _ = fs::create_dir_all(&cache_dir);
+    let dst = cache_dir.join("eniu_taskbar_tap_v4.dll");
+    let need_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
+        (Ok(sm), Ok(dm)) => sm.len() != dm.len() || sm.modified().ok() > dm.modified().ok(),
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    };
+    if need_copy {
+        // Ignore sharing violation if explorer.exe already holds the staged DLL open
+        let _ = fs::copy(&src, &dst);
+    }
+    if dst.exists() {
+        Some(dst)
+    } else {
+        Some(src)
+    }
+}
+
+fn inject_tap_dll(tray_hwnd: HWND, explorer_pid: u32, tray_tid: u32) -> bool {
+    let Some(dll_path) = stage_tap_dll() else {
+        return false;
+    };
+    let dll_w: Vec<u16> = dll_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let event_name: Vec<u16> = format!("Local\\Eniu.TaskbarTap.Ready.v4.{}\0", explorer_pid)
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let Ok(ready_ev) = CreateEventW(None, true, false, PCWSTR(event_name.as_ptr())) else {
+            return false;
+        };
+        let _ = ResetEvent(ready_ev);
+
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) else {
+            let _ = CloseHandle(ready_ev);
+            return false;
+        };
+        let Some(proc_addr) = GetProcAddress(hmod, windows::core::s!("EniuTaskbarHookProc")) else {
+            let _ = FreeLibrary(hmod);
+            let _ = CloseHandle(ready_ev);
+            return false;
+        };
+        let hook_proc: HOOKPROC = Some(std::mem::transmute(proc_addr));
+        let Ok(hook) = SetWindowsHookExW(WH_CALLWNDPROC, hook_proc, hmod, tray_tid) else {
+            let _ = FreeLibrary(hmod);
+            let _ = CloseHandle(ready_ev);
+            return false;
+        };
+
+        // Wake Explorer's UI thread so WH_CALLWNDPROC loads the TAP DLL immediately
+        let mut _res = 0usize;
+        let _ = SendMessageTimeoutW(
+            tray_hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            500,
+            Some(&mut _res),
+        );
+
+        let wait = WaitForSingleObject(ready_ev, 1500);
+        let _ = UnhookWindowsHookEx(hook);
+        let _ = FreeLibrary(hmod);
+        let _ = CloseHandle(ready_ev);
+
+        if wait.0 != 0 {
+            return false;
+        }
+        // Give XAML's initial OnVisualTreeChange callbacks a brief moment to register BackgroundFill
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedTaskbar {
     hwnd: isize,
@@ -80,8 +512,11 @@ pub struct TaskbarManager {
     journal: RecoveryJournal,
     set_wca: Option<SetWindowCompositionAttributeFn>,
     get_wca: Option<GetWindowCompositionAttributeFn>,
+    tap: TapClient,
     applied_hidden: bool,
     applied_transparent: bool,
+    guard_stop_event: HANDLE,
+    guard_active: bool,
 }
 
 impl TaskbarManager {
@@ -92,11 +527,19 @@ impl TaskbarManager {
             journal: RecoveryJournal::default(),
             set_wca,
             get_wca,
+            tap: TapClient::new(),
             applied_hidden: false,
             applied_transparent: false,
+            guard_stop_event: HANDLE::default(),
+            guard_active: false,
         };
         mgr.recover_from_disk_and_orphans();
         mgr
+    }
+
+    #[cfg(test)]
+    pub fn tap_diagnostics(&mut self) -> (u32, u32, u32, isize) {
+        self.tap.diagnostics()
     }
 
     pub fn apply(&mut self, config: TaskbarConfig) {
@@ -162,13 +605,67 @@ impl TaskbarManager {
         &self.config
     }
 
+    fn ensure_crash_guard_running(&mut self) {
+        if self.guard_active {
+            return;
+        }
+        let my_pid = unsafe { GetCurrentProcessId() };
+        let ev_name = taskbar_guard_stop_event_name(my_pid);
+        if self.guard_stop_event.is_invalid() {
+            if let Ok(ev) = unsafe { CreateEventW(None, true, false, PCWSTR(ev_name.as_ptr())) } {
+                self.guard_stop_event = ev;
+            }
+        } else {
+            unsafe {
+                let _ = ResetEvent(self.guard_stop_event);
+            }
+        }
+        // Only spawn guard from real eniu.exe binary (skip during `cargo test` unit test runner)
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let is_eniu_bin = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("eniu.exe"))
+            .unwrap_or(false);
+        if !is_eniu_bin {
+            return;
+        }
+        if Command::new(exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg(TASKBAR_GUARD_FLAG)
+            .arg(my_pid.to_string())
+            .spawn()
+            .is_ok()
+        {
+            self.guard_active = true;
+        }
+    }
+
+    fn stop_crash_guard(&mut self) {
+        if !self.guard_stop_event.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.guard_stop_event);
+            }
+        }
+        self.guard_active = false;
+    }
+
     pub fn restore_all(&mut self) {
+        // On exit (or disable), ALWAYS guarantee the Windows taskbar is genuinely visible
+        // (never trapped hidden or stuck in ABS_AUTOHIDE).
         self.restore_visibility_and_autohide();
+        set_auto_hide(false);
+        for hwnd in find_explorer_taskbars() {
+            force_show_taskbar_window(hwnd);
+        }
         self.restore_appearance();
         self.applied_hidden = false;
         self.applied_transparent = false;
         self.journal = RecoveryJournal::default();
         let _ = fs::remove_file(taskbar_recovery_path());
+        self.stop_crash_guard();
     }
 
     fn recover_from_disk_and_orphans(&mut self) {
@@ -218,6 +715,7 @@ impl TaskbarManager {
                 self.save_journal();
             }
         }
+        self.ensure_crash_guard_running();
         let taskbars = self.ensure_journaled_taskbars();
         if !read_auto_hide().unwrap_or(false) {
             set_auto_hide(true);
@@ -253,34 +751,39 @@ impl TaskbarManager {
             }
         }
         self.applied_hidden = false;
+        self.stop_crash_guard();
     }
 
     fn apply_transparent(&mut self) {
-        let Some(set_wca) = self.set_wca else {
-            return;
-        };
         let taskbars = self.ensure_journaled_taskbars();
-        let mut accent = AccentPolicy {
-            accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
-            accent_flags: 2,
-            gradient_color: 0x0000_0000,
-            animation_id: 0,
-        };
-        for hwnd in taskbars {
-            let mut data = WindowCompositionAttribData {
-                attrib: WCA_ACCENT_POLICY,
-                pv_data: (&mut accent as *mut AccentPolicy).cast::<c_void>(),
-                cb_data: std::mem::size_of::<AccentPolicy>(),
+        if let Some(set_wca) = self.set_wca {
+            let mut accent = AccentPolicy {
+                accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+                accent_flags: 2,
+                gradient_color: 0x0000_0000,
+                animation_id: 0,
             };
-            unsafe {
-                let _ = set_wca(hwnd, &mut data);
+            for hwnd in taskbars {
+                let mut data = WindowCompositionAttribData {
+                    attrib: WCA_ACCENT_POLICY,
+                    pv_data: (&mut accent as *mut AccentPolicy).cast::<c_void>(),
+                    cb_data: std::mem::size_of::<AccentPolicy>(),
+                };
+                unsafe {
+                    let _ = set_wca(hwnd, &mut data);
+                }
             }
         }
+        // On Windows 11 XAML taskbar, zero out BackgroundFill & BackgroundStroke opacity via pure-Rust TAP
+        self.tap.set_transparent(true, false);
         self.applied_transparent = true;
     }
 
     fn restore_appearance(&mut self) {
+        // Restore Windows 11 XAML taskbar BackgroundFill & BackgroundStroke opacity synchronously
+        self.tap.set_transparent(false, true);
         let Some(set_wca) = self.set_wca else {
+            self.applied_transparent = false;
             return;
         };
         for saved in &self.journal.taskbars {
@@ -310,6 +813,12 @@ impl TaskbarManager {
 impl Drop for TaskbarManager {
     fn drop(&mut self) {
         self.restore_all();
+        if !self.guard_stop_event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.guard_stop_event);
+            }
+            self.guard_stop_event = HANDLE::default();
+        }
     }
 }
 

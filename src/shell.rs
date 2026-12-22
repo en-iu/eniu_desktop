@@ -1,15 +1,24 @@
-use crate::dock_model::{entry_name, normalize_local_path, path_key, DockItem, RunningApp};
+use crate::dock_model::{
+    entry_name, is_install_subfolder, normalize_local_path, path_key, DockItem, RunningApp,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, MAX_PATH, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW,
-    MonitorFromPoint, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HBITMAP, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetDIBits, GetMonitorInfoW, GetObjectW,
+    InvalidateRect, MonitorFromPoint, RoundRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
+    DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -40,27 +49,34 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItemImageFactory, IShellLinkW,
-    SHCreateItemFromParsingName, SHDefExtractIconW, SHFileOperationW, SHGetFileInfoW,
-    SHOpenFolderAndSelectItems, ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE, ILCreateFromPathW, ILFree, SHFILEINFOW,
-    SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, SIGDN_FILESYSPATH,
+    SHCreateItemFromParsingName, SHDefExtractIconW, SHEmptyRecycleBinW, SHFileOperationW,
+    SHGetFileInfoW, SHGetNameFromIDList, SHOpenFolderAndSelectItems, SHQueryRecycleBinW,
+    ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FO_DELETE, ILCreateFromPathW, ILFree, SHFILEINFOW, SHFILEOPSTRUCTW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHQUERYRBINFO, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows,
-    FindWindowW, GetClassNameW, GetForegroundWindow, GetIconInfo, GetLastActivePopup,
-    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE,
-    GW_OWNER, HICON, HWND_TOP, ICONINFO, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SC_MINIMIZE,
-    SC_RESTORE, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
-    WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW,
+    GetClientRect, GetForegroundWindow, GetIconInfo, GetLastActivePopup,
+    GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, RegisterClassExW,
+    SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ASFW_ANY, CREATESTRUCTW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWL_EXSTYLE, GW_OWNER, HICON, HMENU, HWND_TOP, HWND_TOPMOST,
+    ICONINFO, IDC_ARROW, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, SC_MINIMIZE, SC_RESTORE,
+    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SYSCOMMAND, WNDCLASSEXW,
+    WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -81,7 +97,8 @@ pub struct IconBitmap {
 }
 
 pub struct IconCache {
-    entries: HashMap<String, Option<Arc<IconBitmap>>>,
+    entries: HashMap<String, (u64, Option<Arc<IconBitmap>>)>,
+    clock: u64,
     max_entries: usize,
 }
 
@@ -89,7 +106,8 @@ impl IconCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            max_entries: max_entries.max(32),
+            clock: 0,
+            max_entries: max_entries.max(24),
         }
     }
 
@@ -98,16 +116,60 @@ impl IconCache {
         if key.is_empty() {
             return None;
         }
-        if let Some(cached) = self.entries.get(&key) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((last_used, cached)) = self.entries.get_mut(&key) {
+            *last_used = tick;
             return cached.clone();
         }
         if self.entries.len() >= self.max_entries {
-            self.entries.clear();
+            // Evict least-recently-used quarter of entries so active Dock icons stay hot
+            let evict_count = (self.max_entries / 4).max(1);
+            let mut ages: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(k, (ts, _))| (*ts, k.clone()))
+                .collect();
+            ages.sort_unstable_by_key(|(ts, _)| *ts);
+            for (_, old_k) in ages.into_iter().take(evict_count) {
+                self.entries.remove(&old_k);
+            }
         }
         let loaded = extract_icon_bitmap(path).map(Arc::new);
-        self.entries.insert(key, loaded.clone());
+        self.entries.insert(key, (tick, loaded.clone()));
         loaded
     }
+
+    pub fn invalidate(&mut self, path: &str) {
+        let key = path_key(path);
+        if !key.is_empty() {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+thread_local! {
+    static SHARED_WIC: std::cell::RefCell<Option<IWICImagingFactory>> = const { std::cell::RefCell::new(None) };
+}
+
+fn shared_wic_factory() -> Option<IWICImagingFactory> {
+    SHARED_WIC.with(|cell| {
+        if let Some(wic) = cell.borrow().as_ref() {
+            return Some(wic.clone());
+        }
+        let created = unsafe {
+            CoCreateInstance::<_, IWICImagingFactory>(
+                &CLSID_WICImagingFactory,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()
+        };
+        if let Some(wic) = &created {
+            *cell.borrow_mut() = Some(wic.clone());
+        }
+        created
+    })
 }
 
 fn extract_icon_bitmap(path: &str) -> Option<IconBitmap> {
@@ -300,9 +362,8 @@ fn wic_source_to_pbgra(
 }
 
 fn wic_hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {
+    let wic = shared_wic_factory()?;
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let bmp = wic.CreateBitmapFromHICON(hicon).ok()?;
         let src: IWICBitmapSource = bmp.cast().ok()?;
         wic_source_to_pbgra(&wic, &src, false)
@@ -310,9 +371,8 @@ fn wic_hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {
 }
 
 fn wic_hbitmap_to_bitmap(hbmp: HBITMAP) -> Option<IconBitmap> {
+    let wic = shared_wic_factory()?;
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         if let Ok(bmp) = wic.CreateBitmapFromHBITMAP(hbmp, None, WICBitmapUsePremultipliedAlpha) {
             if let Ok(src) = bmp.cast::<IWICBitmapSource>() {
                 if let Some(res) = wic_source_to_pbgra(&wic, &src, true) {
@@ -407,9 +467,8 @@ pub fn load_wallpaper_thumbnail(path: &str, max_w: u32, max_h: u32) -> Option<Ic
     }
 
     let wide = to_wide(path);
+    let wic = shared_wic_factory()?;
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let decoder = wic
             .CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -624,6 +683,8 @@ pub struct RunningTracker {
     first_seen: HashMap<String, u64>,
     next_seq: u64,
     descriptions: HashMap<String, String>,
+    pid_buf: Vec<u32>,
+    pid_images: HashMap<u32, Option<String>>,
 }
 
 impl RunningTracker {
@@ -632,11 +693,23 @@ impl RunningTracker {
             first_seen: HashMap::new(),
             next_seq: 1,
             descriptions: HashMap::new(),
+            pid_buf: vec![0u32; 1024],
+            pid_images: HashMap::new(),
         }
     }
 
     pub fn enumerate(&mut self, show_background: bool) -> Vec<RunningApp> {
-        let windows = enumerate_running_windows(show_background);
+        self.enumerate_snapshot(show_background).0
+    }
+
+    pub fn enumerate_snapshot(&mut self, show_background: bool) -> (Vec<RunningApp>, Vec<String>) {
+        self.pid_images.clear();
+        let windows = enumerate_running_windows(show_background, &mut self.pid_images);
+        let live_processes = enumerate_live_process_paths(
+            unsafe { GetCurrentProcessId() },
+            &mut self.pid_buf,
+            &mut self.pid_images,
+        );
         let mut seen_idx: HashMap<String, usize> = HashMap::new();
         let mut ordered: Vec<(u64, RunningApp)> = Vec::new();
 
@@ -645,6 +718,7 @@ impl RunningTracker {
             if key.is_empty() {
                 continue;
             }
+            let raw_hwnd = w.hwnd.0 as isize;
             if let Some(&idx) = seen_idx.get(&key) {
                 let app = &mut ordered[idx].1;
                 if w.unread_count > app.unread_count {
@@ -653,14 +727,22 @@ impl RunningTracker {
                 if !w.is_background {
                     if app.is_background {
                         app.is_background = false;
-                        app.front_window = w.hwnd.0 as isize;
+                        if raw_hwnd != 0 {
+                            app.front_window = raw_hwnd;
+                        }
+                    } else if app.front_window == 0 && raw_hwnd != 0 {
+                        app.front_window = raw_hwnd;
                     }
-                    app.windows.push(w.hwnd.0 as isize);
-                } else {
+                    if raw_hwnd != 0 && !app.windows.contains(&raw_hwnd) {
+                        app.windows.push(raw_hwnd);
+                    }
+                } else if raw_hwnd != 0 {
                     if app.front_window == 0 {
-                        app.front_window = w.hwnd.0 as isize;
+                        app.front_window = raw_hwnd;
                     }
-                    app.windows.push(w.hwnd.0 as isize);
+                    if !app.windows.contains(&raw_hwnd) {
+                        app.windows.push(raw_hwnd);
+                    }
                 }
                 continue;
             }
@@ -689,16 +771,37 @@ impl RunningTracker {
                 RunningApp {
                     executable: w.exe,
                     name,
-                    front_window: w.hwnd.0 as isize,
-                    windows: vec![w.hwnd.0 as isize],
+                    front_window: raw_hwnd,
+                    windows: if raw_hwnd != 0 {
+                        vec![raw_hwnd]
+                    } else {
+                        Vec::new()
+                    },
                     is_background: w.is_background,
                     unread_count: w.unread_count,
                 },
             ));
         }
 
+        // Suppress tray-only child subprocesses (e.g. a webview/plugin exe inside a subfolder)
+        // when their parent application is already present in `ordered`.
+        let parent_keys: Vec<String> = ordered
+            .iter()
+            .map(|(_, app)| path_key(&app.executable))
+            .collect();
+        ordered.retain(|(_, app)| {
+            if !app.is_background || app.front_window != 0 {
+                return true;
+            }
+            let child_key = path_key(&app.executable);
+            !parent_keys
+                .iter()
+                .any(|pk| pk != &child_key && is_install_subfolder(pk, &child_key))
+        });
+
         ordered.sort_by_key(|(seq, _)| *seq);
-        ordered.into_iter().map(|(_, app)| app).collect()
+        let apps = ordered.into_iter().map(|(_, app)| app).collect();
+        (apps, live_processes)
     }
 }
 
@@ -803,6 +906,7 @@ pub fn is_user_installed_app(exe_path: &str) -> bool {
         r"c:\program files (x86)\common files\",
         r"c:\program files\windows defender\",
         r"c:\program files\windows security\",
+        r"c:\program files\wsl\",
         r"c:\programdata\microsoft\",
     ];
     if blocked_prefixes.iter().any(|p| lower.starts_with(p)) {
@@ -1024,13 +1128,99 @@ fn is_restorable_background_window(hwnd: HWND, class_name: &str, title: &str) ->
     }
 }
 
-fn enumerate_running_windows(show_background: bool) -> Vec<EnumeratedWindow> {
-    struct Ctx {
+/// Detects framework-agnostic system-tray icon host windows created by background desktop
+/// apps whose UI window is destroyed or hidden when closed to tray (Electron, Qt5/Qt6,
+/// Tauri/tray-icon, Chromium/CEF, .NET NotifyIcon, Win32 SysTray, etc.).
+pub fn is_tray_host_window(class_name: &str, title: &str) -> bool {
+    let cls_l = class_name.to_ascii_lowercase();
+    let title_l = title.to_ascii_lowercase();
+    if matches!(
+        cls_l.as_str(),
+        "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "notifyiconoverflowwindow"
+            | "top_level_window_for_overflow_xaml_island"
+    ) {
+        return false;
+    }
+    let markers = [
+        "trayicon",
+        "tray_icon",
+        "notifyicon",
+        "statustray",
+        "systray",
+        "taskbaricon",
+    ];
+    markers
+        .iter()
+        .any(|m| cls_l.contains(m) || title_l.contains(m))
+}
+
+fn enumerate_live_process_paths(
+    own_pid: u32,
+    pids: &mut Vec<u32>,
+    pid_images: &mut HashMap<u32, Option<String>>,
+) -> Vec<String> {
+    if pids.len() < 1024 {
+        pids.resize(1024, 0);
+    }
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return Vec::new();
+    }
+    let mut count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+    if count >= pids.len() && pids.len() < 4096 {
+        pids.resize(4096, 0);
+        if unsafe {
+            EnumProcesses(
+                pids.as_mut_ptr(),
+                (pids.len() * std::mem::size_of::<u32>()) as u32,
+                &mut bytes_returned,
+            )
+            .is_ok()
+        } {
+            count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &pid in &pids[..count.min(pids.len())] {
+        if pid == 0 || pid == own_pid {
+            continue;
+        }
+        let img = pid_images
+            .entry(pid)
+            .or_insert_with(|| process_image_path(pid))
+            .clone();
+        if let Some(norm) = img.and_then(|p| normalize_local_path(&p)) {
+            let k = path_key(&norm);
+            if !k.is_empty() && seen.insert(k) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn enumerate_running_windows(
+    show_background: bool,
+    pid_images: &mut HashMap<u32, Option<String>>,
+) -> Vec<EnumeratedWindow> {
+    struct Ctx<'a> {
         own_pid: u32,
         show_background: bool,
-        images: HashMap<u32, Option<String>>,
+        images: &'a mut HashMap<u32, Option<String>>,
         visible: Vec<EnumeratedWindow>,
         background: Vec<EnumeratedWindow>,
+        tray_bg: Vec<EnumeratedWindow>,
         unread_by_exe: HashMap<String, u32>,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1054,8 +1244,9 @@ fn enumerate_running_windows(show_background: bool) -> Vec<EnumeratedWindow> {
         let title = read_window_title(hwnd);
 
         let is_bg_main = !is_tb && is_restorable_background_window(hwnd, &class_name, &title);
+        let is_tray_host = !is_tb && !is_bg_main && is_tray_host_window(&class_name, &title);
         let unread = parse_unread_count_from_title(&title);
-        if !is_tb && !is_bg_main && unread == 0 {
+        if !is_tb && !is_bg_main && !is_tray_host && unread == 0 {
             return BOOL(1);
         }
 
@@ -1102,6 +1293,15 @@ fn enumerate_running_windows(show_background: bool) -> Vec<EnumeratedWindow> {
                 is_background: true,
                 unread_count: unread,
             });
+        } else if is_tray_host && is_user_installed_app(&norm) {
+            // Tray-host window: record the app as alive in background WITHOUT storing the
+            // invisible tray message HWND so activation goes through native tray-icon invoke.
+            ctx.tray_bg.push(EnumeratedWindow {
+                hwnd: HWND::default(),
+                exe: norm,
+                is_background: true,
+                unread_count: unread,
+            });
         }
         BOOL(1)
     }
@@ -1109,9 +1309,10 @@ fn enumerate_running_windows(show_background: bool) -> Vec<EnumeratedWindow> {
     let mut ctx = Ctx {
         own_pid: unsafe { GetCurrentProcessId() },
         show_background,
-        images: HashMap::new(),
+        images: pid_images,
         visible: Vec::new(),
         background: Vec::new(),
+        tray_bg: Vec::new(),
         unread_by_exe: HashMap::new(),
     };
     unsafe {
@@ -1121,6 +1322,7 @@ fn enumerate_running_windows(show_background: bool) -> Vec<EnumeratedWindow> {
     // Merge highest unread count seen across all windows of the same executable
     let mut results = ctx.visible;
     results.extend(ctx.background);
+    results.extend(ctx.tray_bg);
     for w in &mut results {
         let k = path_key(&w.exe);
         if let Some(&u) = ctx.unread_by_exe.get(&k) {
@@ -1256,7 +1458,8 @@ fn find_best_window_for_exe(target_exe: &str) -> Option<HWND> {
         let Some(norm) = normalize_local_path(&resolved) else {
             return BOOL(1);
         };
-        if path_key(&norm) != ctx.target_key {
+        let nk = path_key(&norm);
+        if nk != ctx.target_key && !is_install_subfolder(&ctx.target_key, &nk) {
             return BOOL(1);
         }
         if is_tb {
@@ -2021,12 +2224,15 @@ pub fn activate_or_launch(item: &DockItem) {
             return;
         }
 
-        // 3. Running background app without a cached window (e.g. Docker Desktop): invoke its tray icon
+        // 3. Running background app without a cached window (e.g. Electron/Qt tray app whose UI
+        //    window is destroyed when closed to tray): invoke its native system tray icon first,
+        //    and if no tray icon matched, fall through to open_path so single-instance apps focus.
         let own_pid = unsafe { GetCurrentProcessId() };
         let key = path_key(&target_exe);
         if !key.is_empty() && is_exe_running(&key, own_pid) {
-            let _ = invoke_tray_icon_for_app(&target_exe, &item.name, "");
-            return;
+            if invoke_tray_icon_for_app(&target_exe, &item.name, "") {
+                return;
+            }
         }
     }
     if !item.path.is_empty() {
@@ -2054,7 +2260,8 @@ fn is_exe_running(target_key: &str, own_pid: u32) -> bool {
             continue;
         }
         if let Some(img) = process_image_path(pid).and_then(|p| normalize_local_path(&p)) {
-            if path_key(&img) == target_key {
+            let pk = path_key(&img);
+            if pk == target_key || is_install_subfolder(target_key, &pk) {
                 return true;
             }
         }
@@ -2083,9 +2290,10 @@ pub fn close_item_windows(item: &DockItem) {
 
     let resolved = resolve_shortcut_target(&item.path);
     let target_key = path_key(&resolved);
+    let running_key = path_key(&item.running_program);
     let fname = target_key.rsplit('\\').next().unwrap_or("");
     // Never kill Windows Explorer shell process itself (only close its folder windows above)
-    if fname.eq_ignore_ascii_case("explorer.exe") || target_key.is_empty() {
+    if fname.eq_ignore_ascii_case("explorer.exe") || (target_key.is_empty() && running_key.is_empty()) {
         return;
     }
 
@@ -2115,7 +2323,12 @@ pub fn close_item_windows(item: &DockItem) {
         let matches = window_pids.contains(&pid)
             || process_image_path(pid)
                 .and_then(|p| normalize_local_path(&p))
-                .map(|p| path_key(&p) == target_key)
+                .map(|p| {
+                    let pk = path_key(&p);
+                    (!target_key.is_empty()
+                        && (pk == target_key || is_install_subfolder(&target_key, &pk)))
+                        || (!running_key.is_empty() && pk == running_key)
+                })
                 .unwrap_or(false);
         if matches {
             unsafe {
@@ -2305,9 +2518,8 @@ pub fn pick_wallpaper_files(owner: HWND) -> Vec<String> {
 
 pub fn load_image_dimensions(path: &str) -> Option<(u32, u32)> {
     let wide = to_wide(path);
+    let wic = shared_wic_factory()?;
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let decoder = wic
             .CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -2410,5 +2622,707 @@ pub(crate) fn set_auto_start_enabled_for_name(value_name: &str, enabled: bool) -
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+const RECYCLE_BIN_CLSID_LOWER: &str = "645ff040-5081-101b-9f08-00aa002f954e";
+
+/// Detects whether a Dock shortcut points to the Windows Recycle Bin
+/// (either via CLSID path, `.lnk` Shell PIDL target, or Recycle Bin shortcut name).
+pub fn is_recycle_bin_path(path: &str, target: &str) -> bool {
+    let lp = path.to_ascii_lowercase();
+    let lt = target.to_ascii_lowercase();
+    if lp.contains(RECYCLE_BIN_CLSID_LOWER) || lt.contains(RECYCLE_BIN_CLSID_LOWER) {
+        return true;
+    }
+    if lp.ends_with(".lnk") {
+        if let Some(pidl_name) = shortcut_pidl_parsing_name(path) {
+            if pidl_name.to_ascii_lowercase().contains(RECYCLE_BIN_CLSID_LOWER) {
+                return true;
+            }
+        }
+    }
+    let stem = entry_name(path).trim().to_ascii_lowercase();
+    stem == "回收站" || stem == "recycle bin"
+}
+
+fn shortcut_pidl_parsing_name(lnk_path: &str) -> Option<String> {
+    unsafe {
+        let link = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file = link.cast::<IPersistFile>().ok()?;
+        let wide = to_wide(lnk_path);
+        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let pidl = link.GetIDList().ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+        let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING)
+            .ok()
+            .and_then(|pw| {
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const c_void));
+                s
+            });
+        CoTaskMemFree(Some(pidl as *const c_void));
+        name
+    }
+}
+
+/// Queries total item count currently inside the Windows Recycle Bin across all drives.
+pub fn recycle_bin_item_count() -> i64 {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    unsafe {
+        if SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() {
+            info.i64NumItems
+        } else {
+            0
+        }
+    }
+}
+
+/// Invokes the native Windows Empty Recycle Bin flow (native confirmation dialog, progress & sound).
+pub fn empty_recycle_bin(owner: HWND) -> bool {
+    unsafe { SHEmptyRecycleBinW(owner, PCWSTR::null(), 0).is_ok() }
+}
+
+/// Adds an application/shortcut/folder into the Dock shortcuts directory:
+/// - `.lnk` / `.url` files are copied directly into `dir`
+/// - executables / folders / other files get a native Windows `.lnk` shortcut created inside `dir`
+pub fn add_shortcut_to_dir(source_path: &str, dir: &Path) -> Option<std::path::PathBuf> {
+    let _ = std::fs::create_dir_all(dir);
+    let src = Path::new(source_path);
+    if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(src), std::fs::canonicalize(dir)) {
+        if cs.parent() == Some(cd.as_path()) {
+            return Some(src.to_path_buf());
+        }
+    }
+    let lower = source_path.to_ascii_lowercase();
+    if lower.ends_with(".lnk") || lower.ends_with(".url") {
+        let fname = src.file_name()?;
+        let dest = unique_shortcut_dest(dir, fname);
+        std::fs::copy(src, &dest).ok()?;
+        return Some(dest);
+    }
+
+    let base_name = if lower.ends_with(".exe") {
+        app_display_name(source_path)
+    } else {
+        entry_name(source_path)
+    };
+    let clean_name = sanitize_filename(&base_name);
+    let lnk_name = format!("{}.lnk", if clean_name.is_empty() { "应用" } else { &clean_name });
+    let dest = unique_shortcut_dest(dir, std::ffi::OsStr::new(&lnk_name));
+
+    unsafe {
+        let link = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let target_w = to_wide(source_path);
+        link.SetPath(PCWSTR(target_w.as_ptr())).ok()?;
+        if let Some(parent) = src.parent().and_then(|p| p.to_str()) {
+            let work_w = to_wide(parent);
+            let _ = link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()));
+        }
+        let persist = link.cast::<IPersistFile>().ok()?;
+        let dest_w = to_wide(dest.to_str()?);
+        persist.Save(PCWSTR(dest_w.as_ptr()), true).ok()?;
+    }
+    Some(dest)
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn unique_shortcut_dest(dir: &Path, file_name: &std::ffi::OsStr) -> std::path::PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let name_str = file_name.to_string_lossy();
+    let (stem, ext) = match name_str.rfind('.') {
+        Some(pos) if pos > 0 => (&name_str[..pos], Some(&name_str[pos..])),
+        _ => (name_str.as_ref(), None),
+    };
+    for i in 2..1000 {
+        let next = match ext {
+            Some(e) => dir.join(format!("{} ({}){}", stem, i, e)),
+            None => dir.join(format!("{} ({})", stem, i)),
+        };
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+// ---------------------------------------------------------------------------
+// Sleek borderless dark-glass modal rename prompt matching eniu's aesthetic
+// ---------------------------------------------------------------------------
+
+const RENAME_DLG_CLASS: &str = "EniuRenameDialogV2";
+const ID_RENAME_EDIT: usize = 3001;
+const ID_RENAME_OK: usize = 3002;
+const ID_RENAME_CANCEL: usize = 3003;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameBtnHover {
+    None,
+    Close,
+    Cancel,
+    Ok,
+}
+
+struct RenameDialogState {
+    edit_hwnd: HWND,
+    done: bool,
+    accepted: bool,
+    result: String,
+    scale: f32,
+    opened_at: std::time::Instant,
+    hover: RenameBtnHover,
+    edit_box_rc: RECT,
+    close_rc: RECT,
+    cancel_rc: RECT,
+    ok_rc: RECT,
+    bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
+    title_font: HFONT,
+    btn_font: HFONT,
+}
+
+fn pt_in_rect(rc: RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x <= rc.right && y >= rc.top && y <= rc.bottom
+}
+
+fn rename_hit(st: &RenameDialogState, x: i32, y: i32) -> RenameBtnHover {
+    if pt_in_rect(st.ok_rc, x, y) {
+        RenameBtnHover::Ok
+    } else if pt_in_rect(st.cancel_rc, x, y) {
+        RenameBtnHover::Cancel
+    } else if pt_in_rect(st.close_rc, x, y) {
+        RenameBtnHover::Close
+    } else {
+        RenameBtnHover::None
+    }
+}
+
+unsafe fn paint_rename_dialog(hwnd: HWND, st: &RenameDialogState) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let _ = FillRect(hdc, &rc, st.bg_brush);
+
+    let s = st.scale;
+    let r_box = (8.0 * s).round() as i32;
+    let r_btn = (8.0 * s).round() as i32;
+
+    // Title "重命名"
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, COLORREF(0x00FA_F5F0));
+    let old_font = SelectObject(hdc, st.title_font);
+    let mut title_rc = RECT {
+        left: (18.0 * s).round() as i32,
+        top: (14.0 * s).round() as i32,
+        right: st.close_rc.left - (8.0 * s).round() as i32,
+        bottom: (38.0 * s).round() as i32,
+    };
+    let mut title_w: Vec<u16> = "重命名".encode_utf16().collect();
+    let _ = DrawTextW(hdc, &mut title_w, &mut title_rc, DT_SINGLELINE | DT_VCENTER);
+
+    // Subtle close "×" button at top-right
+    if st.hover == RenameBtnHover::Close {
+        let br = CreateSolidBrush(COLORREF(0x0040_3328));
+        let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0040_3328));
+        let ob = SelectObject(hdc, br);
+        let op = SelectObject(hdc, pen);
+        let _ = RoundRect(
+            hdc,
+            st.close_rc.left,
+            st.close_rc.top,
+            st.close_rc.right,
+            st.close_rc.bottom,
+            r_btn,
+            r_btn,
+        );
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        let _ = DeleteObject(br);
+        let _ = DeleteObject(pen);
+    }
+    let _ = SetTextColor(
+        hdc,
+        if st.hover == RenameBtnHover::Close {
+            COLORREF(0x00FF_FFFF)
+        } else {
+            COLORREF(0x00B8_A394)
+        },
+    );
+    let mut x_rc = st.close_rc;
+    let mut x_w: Vec<u16> = "×".encode_utf16().collect();
+    let _ = DrawTextW(
+        hdc,
+        &mut x_w,
+        &mut x_rc,
+        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+    );
+
+    // Rounded dark input frame with blue focus border around EDIT control
+    {
+        let pen = CreatePen(PS_SOLID, (1.5 * s).round().max(1.0) as i32, COLORREF(0x00F6_823B));
+        let ob = SelectObject(hdc, st.edit_brush);
+        let op = SelectObject(hdc, pen);
+        let _ = RoundRect(
+            hdc,
+            st.edit_box_rc.left,
+            st.edit_box_rc.top,
+            st.edit_box_rc.right,
+            st.edit_box_rc.bottom,
+            r_box,
+            r_box,
+        );
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        let _ = DeleteObject(pen);
+    }
+
+    // Helper for rounded pill buttons
+    let draw_pill = |hdc: HDC, brc: RECT, fill: COLORREF, border: COLORREF, txt_col: COLORREF, label: &str| {
+        let br = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let ob = SelectObject(hdc, br);
+        let op = SelectObject(hdc, pen);
+        let _ = RoundRect(hdc, brc.left, brc.top, brc.right, brc.bottom, r_btn, r_btn);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        let _ = DeleteObject(br);
+        let _ = DeleteObject(pen);
+
+        let _ = SetTextColor(hdc, txt_col);
+        let mut tr = brc;
+        let mut w: Vec<u16> = label.encode_utf16().collect();
+        let _ = DrawTextW(hdc, &mut w, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    };
+
+    SelectObject(hdc, st.btn_font);
+    // Cancel pill (dark glass)
+    let (cancel_bg, cancel_bd) = if st.hover == RenameBtnHover::Cancel {
+        (COLORREF(0x0052_4134), COLORREF(0x006B_5848))
+    } else {
+        (COLORREF(0x003E_3126), COLORREF(0x0054_4437))
+    };
+    draw_pill(
+        hdc,
+        st.cancel_rc,
+        cancel_bg,
+        cancel_bd,
+        COLORREF(0x00F0_E8E2),
+        "取消",
+    );
+
+    // OK pill (vibrant blue primary)
+    let ok_bg = if st.hover == RenameBtnHover::Ok {
+        COLORREF(0x00FA_A560)
+    } else {
+        COLORREF(0x00F6_823B)
+    };
+    draw_pill(
+        hdc,
+        st.ok_rc,
+        ok_bg,
+        ok_bg,
+        COLORREF(0x00FF_FFFF),
+        "确定",
+    );
+
+    SelectObject(hdc, old_font);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn rename_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameDialogState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_ERASEBKGND => return windows::Win32::Foundation::LRESULT(1),
+        WM_PAINT => {
+            paint_rename_dialog(hwnd, st);
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let _ = SetTextColor(hdc, COLORREF(0x00FC_FAF8));
+            let _ = SetBkColor(hdc, COLORREF(0x0020_1510));
+            return windows::Win32::Foundation::LRESULT(st.edit_brush.0 as isize);
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let next = rename_hit(st, x, y);
+            if next != st.hover {
+                st.hover = next;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            match rename_hit(st, x, y) {
+                RenameBtnHover::Ok => {
+                    let _ = SendMessageW(hwnd, WM_COMMAND, WPARAM(ID_RENAME_OK), LPARAM(0));
+                }
+                RenameBtnHover::Cancel | RenameBtnHover::Close => {
+                    let _ = SendMessageW(hwnd, WM_COMMAND, WPARAM(ID_RENAME_CANCEL), LPARAM(0));
+                }
+                RenameBtnHover::None => {}
+            }
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            if !active && st.opened_at.elapsed().as_millis() >= 180 {
+                st.accepted = false;
+                st.done = true;
+            }
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            if id == ID_RENAME_OK || id == 1 {
+                let len = GetWindowTextLengthW(st.edit_hwnd);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    GetWindowTextW(st.edit_hwnd, &mut buf);
+                    st.result = from_wide_slice(&buf).trim().to_string();
+                }
+                st.accepted = true;
+                st.done = true;
+                return windows::Win32::Foundation::LRESULT(0);
+            } else if id == ID_RENAME_CANCEL || id == 2 {
+                st.accepted = false;
+                st.done = true;
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+        }
+        WM_CLOSE => {
+            st.accepted = false;
+            st.done = true;
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn prompt_rename_dialog(owner: HWND, current_name: &str, is_dir: bool) -> Option<String> {
+    let cls = to_wide(RENAME_DLG_CLASS);
+    let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()? };
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(rename_dlg_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
+    let scale = if dpi >= 72 { dpi as f32 / 96.0 } else { 1.0 };
+    let w = (368.0 * scale).round() as i32;
+    let h = (150.0 * scale).round() as i32;
+
+    let mut owner_rc = RECT::default();
+    let (x, y) = if unsafe { GetWindowRect(owner, &mut owner_rc).is_ok() } {
+        (
+            owner_rc.left + ((owner_rc.right - owner_rc.left) - w) / 2,
+            owner_rc.top + ((owner_rc.bottom - owner_rc.top) - h) / 2,
+        )
+    } else {
+        (400, 300)
+    };
+
+    let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x002E_211B)) }; // #1B212E
+    let edit_brush = unsafe { CreateSolidBrush(COLORREF(0x0020_1510)) }; // #101520
+    let font_name = to_wide("Microsoft YaHei UI");
+    let make_font = |pt: f32, weight: i32| unsafe {
+        CreateFontW(
+            -((pt * scale).round() as i32),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR(font_name.as_ptr()),
+        )
+    };
+    let title_font = make_font(15.0, FW_SEMIBOLD.0 as i32);
+    let edit_font = make_font(14.0, FW_NORMAL.0 as i32);
+    let btn_font = make_font(13.0, FW_MEDIUM.0 as i32);
+
+    let pad = (18.0 * scale).round() as i32;
+    let edit_top = (48.0 * scale).round() as i32;
+    let edit_h = (36.0 * scale).round() as i32;
+    let edit_box_rc = RECT {
+        left: pad,
+        top: edit_top,
+        right: w - pad,
+        bottom: edit_top + edit_h,
+    };
+    let close_sz = (24.0 * scale).round() as i32;
+    let close_rc = RECT {
+        left: w - pad - close_sz,
+        top: (13.0 * scale).round() as i32,
+        right: w - pad,
+        bottom: (13.0 * scale).round() as i32 + close_sz,
+    };
+    let btn_w = (76.0 * scale).round() as i32;
+    let btn_h = (32.0 * scale).round() as i32;
+    let btn_gap = (10.0 * scale).round() as i32;
+    let btn_top = edit_box_rc.bottom + (16.0 * scale).round() as i32;
+    let ok_rc = RECT {
+        left: w - pad - btn_w,
+        top: btn_top,
+        right: w - pad,
+        bottom: btn_top + btn_h,
+    };
+    let cancel_rc = RECT {
+        left: ok_rc.left - btn_gap - btn_w,
+        top: btn_top,
+        right: ok_rc.left - btn_gap,
+        bottom: btn_top + btn_h,
+    };
+
+    let mut state = Box::new(RenameDialogState {
+        edit_hwnd: HWND::default(),
+        done: false,
+        accepted: false,
+        result: String::new(),
+        scale,
+        opened_at: std::time::Instant::now(),
+        hover: RenameBtnHover::None,
+        edit_box_rc,
+        close_rc,
+        cancel_rc,
+        ok_rc,
+        bg_brush,
+        edit_brush,
+        title_font,
+        btn_font,
+    });
+
+    let Ok(dlg) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            None,
+            hinst,
+            Some((&mut *state as *mut RenameDialogState).cast::<c_void>()),
+        )
+    }) else {
+        unsafe {
+            let _ = DeleteObject(bg_brush);
+            let _ = DeleteObject(edit_brush);
+            let _ = DeleteObject(title_font);
+            let _ = DeleteObject(edit_font);
+            let _ = DeleteObject(btn_font);
+        }
+        return None;
+    };
+
+    let dark: i32 = 1;
+    let corner: u32 = DWMWCP_ROUND.0 as u32;
+    let border_col: u32 = 0x004F_4236;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_BORDER_COLOR,
+            (&border_col as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+
+    let edit_cls = to_wide("EDIT");
+    let init_text = to_wide(current_name);
+    let in_pad_x = (10.0 * scale).round() as i32;
+    let in_pad_y = (8.0 * scale).round() as i32;
+    let edit_hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(edit_cls.as_ptr()),
+            PCWSTR(init_text.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            edit_box_rc.left + in_pad_x,
+            edit_box_rc.top + in_pad_y,
+            (edit_box_rc.right - edit_box_rc.left) - in_pad_x * 2,
+            (edit_box_rc.bottom - edit_box_rc.top) - in_pad_y * 2,
+            dlg,
+            HMENU(ID_RENAME_EDIT as *mut c_void),
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+    state.edit_hwnd = edit_hwnd;
+
+    unsafe {
+        if !edit_hwnd.is_invalid() {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_SETFONT,
+                WPARAM(edit_font.0 as usize),
+                LPARAM(1),
+            );
+        }
+        let sel_end = if !is_dir {
+            current_name
+                .rfind('.')
+                .filter(|&p| p > 0)
+                .map(|p| current_name[..p].encode_utf16().count())
+                .unwrap_or_else(|| current_name.encode_utf16().count())
+        } else {
+            current_name.encode_utf16().count()
+        };
+        let _ = EnableWindow(owner, false);
+        let _ = SetWindowPos(
+            dlg,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetForegroundWindow(dlg);
+        let _ = SetFocus(edit_hwnd);
+        let _ = SendMessageW(edit_hwnd, EM_SETSEL_MSG, WPARAM(0), LPARAM(sel_end as isize));
+
+        let mut msg = MSG::default();
+        while !state.done {
+            let ok = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if ok.0 <= 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN {
+                let vk = (msg.wParam.0 & 0xFFFF) as u16;
+                if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 {
+                    let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_RENAME_OK), LPARAM(0));
+                    continue;
+                } else if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
+                    let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_RENAME_CANCEL), LPARAM(0));
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = EnableWindow(owner, true);
+        let _ = DestroyWindow(dlg);
+        let _ = DeleteObject(bg_brush);
+        let _ = DeleteObject(edit_brush);
+        let _ = DeleteObject(title_font);
+        let _ = DeleteObject(edit_font);
+        let _ = DeleteObject(btn_font);
+        let _ = SetForegroundWindow(owner);
+    }
+
+    if state.accepted && !state.result.is_empty() && state.result != current_name {
+        Some(state.result.clone())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tray_host_tests {
+    use super::{is_tray_host_window, is_user_installed_app};
+
+    #[test]
+    fn recognizes_universal_framework_tray_hosts_and_rejects_shell() {
+        assert!(is_tray_host_window("Electron_NotifyIconHostWindow", ""));
+        assert!(is_tray_host_window(
+            "Qt624TrayIconMessageWindowClass",
+            "QTrayIconMessageWindow"
+        ));
+        assert!(is_tray_host_window("tray_icon_app", ""));
+        assert!(is_tray_host_window("Chrome_StatusTrayWindow", ""));
+        assert!(is_tray_host_window("WindowsForms10.Window.8", "MyNotifyIcon"));
+        assert!(!is_tray_host_window("Shell_TrayWnd", ""));
+        assert!(!is_tray_host_window("Shell_SecondaryTrayWnd", ""));
+        assert!(!is_tray_host_window("Base_PowerMessageWindow", ""));
+        assert!(!is_tray_host_window("Chrome_WidgetWin_0", ""));
+    }
+
+    #[test]
+    fn filters_wsl_os_bridge_from_user_installed_apps() {
+        assert!(!is_user_installed_app(r"C:\Program Files\WSL\msrdc.exe"));
+        assert!(is_user_installed_app(
+            r"C:\Users\Me\AppData\Local\Programs\SomeApp\frontend\SomeApp.exe"
+        ));
+        assert!(is_user_installed_app(r"E:\app\AnyTool\AnyTool.exe"));
     }
 }

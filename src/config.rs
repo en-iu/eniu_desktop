@@ -316,6 +316,7 @@ pub struct DockConfig {
     pub hidden_running: Vec<String>,
     pub hotkey_enabled: bool,
     pub summon_hotkey: HotkeySpec,
+    pub storage_dir: Option<String>,
     pub pinned: Vec<String>,
 }
 
@@ -336,6 +337,7 @@ impl Default for DockConfig {
             hidden_running: Vec::new(),
             hotkey_enabled: true,
             summon_hotkey: HotkeySpec::new(MOD_ALT, 0x44), // Alt + D
+            storage_dir: None,
             pinned: Vec::new(),
         }
     }
@@ -344,17 +346,22 @@ impl Default for DockConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileGridConfig {
+    pub enabled: bool,
     pub icon_scale: i32,
     pub import_mode: FileImportMode,
     pub storage_dir: Option<String>,
+    /// Custom per-folder item ordering (relative folder key -> ordered entry names).
+    pub custom_order: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for FileGridConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             icon_scale: DEFAULT_ICON_SCALE,
             import_mode: FileImportMode::Copy,
             storage_dir: None,
+            custom_order: BTreeMap::new(),
         }
     }
 }
@@ -364,6 +371,7 @@ impl Default for FileGridConfig {
 pub enum IslandStyle {
     Obsidian,
     Frosted,
+    Transparent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +380,11 @@ pub struct IslandConfig {
     pub enabled: bool,
     pub style: IslandStyle,
     pub top_offset: i32,
+    pub custom_position: bool,
+    pub screen_index: usize,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub ignored_apps: Vec<String>,
 }
 
 impl Default for IslandConfig {
@@ -380,7 +393,61 @@ impl Default for IslandConfig {
             enabled: true,
             style: IslandStyle::Obsidian,
             top_offset: DEFAULT_ISLAND_TOP_OFFSET,
+            custom_position: false,
+            screen_index: 1,
+            pos_x: 0,
+            pos_y: DEFAULT_ISLAND_TOP_OFFSET,
+            ignored_apps: Vec::new(),
         }
+    }
+}
+
+pub fn normalize_app_exe_name(path_or_exe: &str) -> String {
+    let trimmed = path_or_exe.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let fname = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    fname.to_ascii_lowercase()
+}
+
+impl IslandConfig {
+    pub fn is_app_ignored(&self, exe_or_key: &str) -> bool {
+        let norm = normalize_app_exe_name(exe_or_key);
+        if norm.is_empty() {
+            return false;
+        }
+        self.ignored_apps
+            .iter()
+            .any(|item| normalize_app_exe_name(item) == norm)
+    }
+
+    pub fn add_ignored_app(&mut self, exe_or_key: &str) -> bool {
+        let norm = normalize_app_exe_name(exe_or_key);
+        if norm.is_empty() {
+            return false;
+        }
+        if self
+            .ignored_apps
+            .iter()
+            .any(|item| normalize_app_exe_name(item) == norm)
+        {
+            return false;
+        }
+        self.ignored_apps.push(norm);
+        true
+    }
+
+    pub fn remove_ignored_app(&mut self, exe_or_key: &str) -> bool {
+        let norm = normalize_app_exe_name(exe_or_key);
+        let before = self.ignored_apps.len();
+        self.ignored_apps
+            .retain(|item| normalize_app_exe_name(item) != norm);
+        self.ignored_apps.len() != before
     }
 }
 
@@ -444,6 +511,19 @@ impl AppConfig {
             .island
             .top_offset
             .clamp(MIN_ISLAND_TOP_OFFSET, MAX_ISLAND_TOP_OFFSET);
+        self.island.screen_index = self.island.screen_index.max(1);
+        self.island.pos_x = self.island.pos_x.max(0);
+        self.island.pos_y = self.island.pos_y.max(0);
+        let mut seen_ignored = std::collections::HashSet::new();
+        self.island.ignored_apps.retain_mut(|item| {
+            let norm = normalize_app_exe_name(item);
+            if norm.is_empty() || !seen_ignored.insert(norm.clone()) {
+                false
+            } else {
+                *item = norm;
+                true
+            }
+        });
     }
 
     pub fn resolved_file_grid_dir(&self) -> PathBuf {
@@ -454,6 +534,16 @@ impl AppConfig {
             }
         }
         default_file_grid_dir()
+    }
+
+    pub fn resolved_dock_apps_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.dock.storage_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        default_dock_apps_dir()
     }
 }
 
@@ -466,6 +556,10 @@ pub fn install_dir() -> PathBuf {
 
 pub fn default_file_grid_dir() -> PathBuf {
     install_dir().join("file_grid")
+}
+
+pub fn default_dock_apps_dir() -> PathBuf {
+    install_dir().join("dock_apps")
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -521,6 +615,7 @@ pub fn load_config() -> AppConfig {
     };
     cfg.sanitize();
     let _ = fs::create_dir_all(cfg.resolved_file_grid_dir());
+    let _ = fs::create_dir_all(cfg.resolved_dock_apps_dir());
     cfg
 }
 

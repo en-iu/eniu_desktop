@@ -4,6 +4,7 @@ use crate::surface::{
     draw_glass_panel, draw_icon_bitmap, draw_text, fill_ellipse, fill_rounded_rect, rgba,
     stroke_rounded_rect, GraphicsEngine, LayeredSurface,
 };
+use crate::wallpaper::enumerate_monitors;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -38,8 +39,8 @@ const TIMER_ANIM: usize = 0x7101;
 const TIMER_COLLAPSE: usize = 0x7102;
 const TIMER_CLOCK: usize = 0x7103;
 
-const IDLE_W_DIP: f32 = 88.0;
-const IDLE_H_DIP: f32 = 32.0;
+pub const IDLE_W_DIP: f32 = 88.0;
+pub const IDLE_H_DIP: f32 = 32.0;
 const COMPACT_W_DIP: f32 = 286.0;
 const COMPACT_H_DIP: f32 = 40.0;
 const EXPANDED_W_DIP: f32 = 456.0;
@@ -63,6 +64,8 @@ pub struct IslandMessage {
 
 pub enum IslandAction {
     OpenMessage { exe_path: String, hint_hwnd: isize },
+    IgnoreApp { app_key: String, exe_path: String },
+    ClearAll,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +106,8 @@ impl AxisSpring {
 enum HitTarget {
     ExpandToggle,
     Tab(Option<String>),
+    ClearAll,
+    IgnoreApp { app_key: String, exe_path: String },
     MessageRow(u64),
 }
 
@@ -243,6 +248,13 @@ impl IslandWindow {
         self.state.borrow().messages.len()
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.state
+            .try_borrow()
+            .map(|st| st.animating)
+            .unwrap_or(false)
+    }
+
     pub fn reposition(&self) {
         let mut st = self.state.borrow_mut();
         if st.config.enabled {
@@ -323,7 +335,7 @@ impl IslandWindow {
     }
 
     /// Automatically removes all pending Dynamic Island messages for `app_key`
-    /// (called when the user opens or switches focus to that application).
+    /// (called when the user opens or switches focus to that application, or ignores it).
     pub fn clear_app(&self, app_key: &str) {
         if app_key.is_empty() {
             return;
@@ -342,6 +354,24 @@ impl IslandWindow {
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_COLLAPSE);
             }
+        }
+        st.start_anim();
+        st.paint_current();
+    }
+
+    /// Removes all pending Dynamic Island messages at once and smoothly collapses back to the idle clock pill.
+    pub fn clear_all(&self) {
+        let mut st = self.state.borrow_mut();
+        if st.messages.is_empty() {
+            return;
+        }
+        st.messages.clear();
+        st.selected_app_key = None;
+        st.expanded = false;
+        st.scroll_y = 0.0;
+        st.hover_idx = None;
+        unsafe {
+            let _ = KillTimer(st.hwnd, TIMER_COLLAPSE);
         }
         st.start_anim();
         st.paint_current();
@@ -495,19 +525,28 @@ impl IslandState {
             return;
         }
 
-        let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let bounds = if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
-            mi.rcMonitor
+        let monitors = enumerate_monitors();
+        let bounds = if let Some(m) = monitors
+            .iter()
+            .find(|m| m.index == self.config.screen_index)
+            .or_else(|| monitors.first())
+        {
+            m.bounds
         } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
+            let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+                mi.rcMonitor
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                }
             }
         };
 
@@ -522,13 +561,33 @@ impl IslandState {
         let px_w = (win_w_dip * scale).round().max(1.0) as u32;
         let px_h = (win_h_dip * scale).round().max(1.0) as u32;
 
-        let screen_w = bounds.right - bounds.left;
-        let top_off_px = (self.config.top_offset as f32 * scale).round() as i32;
+        let screen_w = (bounds.right - bounds.left).max(1);
         let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
-        self.win_origin = POINT {
-            x: bounds.left + (screen_w - px_w as i32) / 2,
-            y: bounds.top + top_off_px - shadow_px,
-        };
+        let pill_px_w = (pill_w * scale).round() as i32;
+        let pill_px_h = (pill_h * scale).round() as i32;
+
+        if self.config.custom_position {
+            // Pin idle capsule to exact (pos_x, pos_y) on selected screen; when expanding,
+            // expand around the idle capsule's horizontal center and clamp inside monitor bounds.
+            let idle_px_w = (IDLE_W_DIP * scale).round() as i32;
+            let anchor_cx = bounds.left + self.config.pos_x + idle_px_w / 2;
+            let min_left = bounds.left;
+            let max_left = (bounds.right - pill_px_w).max(bounds.left);
+            let pill_left = (anchor_cx - pill_px_w / 2).clamp(min_left, max_left);
+            let min_top = bounds.top;
+            let max_top = (bounds.bottom - pill_px_h).max(bounds.top);
+            let pill_top = (bounds.top + self.config.pos_y).clamp(min_top, max_top);
+            self.win_origin = POINT {
+                x: pill_left - shadow_px,
+                y: pill_top - shadow_px,
+            };
+        } else {
+            let top_off_px = (self.config.top_offset as f32 * scale).round() as i32;
+            self.win_origin = POINT {
+                x: bounds.left + (screen_w - px_w as i32) / 2,
+                y: bounds.top + top_off_px - shadow_px,
+            };
+        }
 
         let gfx = Rc::clone(&self.gfx);
         let Ok(rt) = self.surface.ensure_size(&gfx, px_w, px_h, self.dpi) else {
@@ -566,7 +625,8 @@ impl IslandState {
                 a: 0.0,
             }));
 
-            // Lume-style Obsidian pill or Frosted glass pill
+            // Lume-style Obsidian pill, Frosted glass pill, or Pure Transparent pill
+            let is_transparent = self.config.style == IslandStyle::Transparent;
             match self.config.style {
                 IslandStyle::Obsidian => {
                     fill_rounded_rect(
@@ -597,12 +657,30 @@ impl IslandState {
                 IslandStyle::Frosted => {
                     draw_glass_panel(&rt, pill_r, radius, DockMaterial::Frosted);
                 }
+                IslandStyle::Transparent => {
+                    draw_glass_panel(&rt, pill_r, radius, DockMaterial::Transparent);
+                }
             }
 
             if self.messages.is_empty() {
                 // Always-on compact idle clock pill (just slightly wider than HH:mm)
                 if pill_h >= 20.0 {
                     if let Some(fmt) = &clock_fmt {
+                        if is_transparent {
+                            // Crisp soft drop shadow so time remains legible on bright wallpapers
+                            draw_text(
+                                &rt,
+                                &self.last_clock_str,
+                                fmt,
+                                D2D_RECT_F {
+                                    left: pill_r.left,
+                                    top: pill_r.top + 1.2,
+                                    right: pill_r.right,
+                                    bottom: pill_r.bottom + 1.2,
+                                },
+                                rgba(0, 0, 0, 0.58),
+                            );
+                        }
                         draw_text(
                             &rt,
                             &self.last_clock_str,
@@ -645,7 +723,16 @@ impl IslandState {
                         right: pill_r.right - 10.0,
                         bottom: pill_r.top + (pill_h + 22.0) * 0.5,
                     };
-                    fill_rounded_rect(&rt, badge_r, 11.0, rgba(48, 209, 88, 0.22));
+                    fill_rounded_rect(
+                        &rt,
+                        badge_r,
+                        11.0,
+                        if is_transparent {
+                            rgba(16, 185, 129, 0.36)
+                        } else {
+                            rgba(48, 209, 88, 0.22)
+                        },
+                    );
                     if let Some(fmt) = &badge_fmt {
                         draw_text(&rt, &count_txt, fmt, badge_r, rgba(48, 209, 88, 1.0));
                     }
@@ -653,18 +740,27 @@ impl IslandState {
                     // Middle single-line summary
                     let line = format!("{} · {}", latest.app_name, latest.summary);
                     if let Some(fmt) = &title_fmt {
-                        draw_text(
-                            &rt,
-                            &line,
-                            fmt,
-                            D2D_RECT_F {
-                                left: icon_r.right + 10.0,
-                                top: pill_r.top,
-                                right: badge_r.left - 8.0,
-                                bottom: pill_r.bottom,
-                            },
-                            rgba(248, 250, 252, 0.96),
-                        );
+                        let txt_r = D2D_RECT_F {
+                            left: icon_r.right + 10.0,
+                            top: pill_r.top,
+                            right: badge_r.left - 8.0,
+                            bottom: pill_r.bottom,
+                        };
+                        if is_transparent {
+                            draw_text(
+                                &rt,
+                                &line,
+                                fmt,
+                                D2D_RECT_F {
+                                    left: txt_r.left,
+                                    top: txt_r.top + 1.0,
+                                    right: txt_r.right,
+                                    bottom: txt_r.bottom + 1.0,
+                                },
+                                rgba(0, 0, 0, 0.62),
+                            );
+                        }
+                        draw_text(&rt, &line, fmt, txt_r, rgba(248, 250, 252, 0.96));
                     }
 
                     self.hits.push(HitRect {
@@ -676,8 +772,15 @@ impl IslandState {
                     let tabs = self.compute_tabs();
                     let tab_y = pill_r.top + 10.0;
                     let tab_h = 28.0;
+                    let clear_w = 68.0;
+                    let clear_r = D2D_RECT_F {
+                        left: pill_r.right - PAD_DIP - clear_w,
+                        top: tab_y,
+                        right: pill_r.right - PAD_DIP,
+                        bottom: tab_y + tab_h,
+                    };
                     let mut tx = pill_r.left + PAD_DIP;
-                    let tab_max_x = pill_r.right - PAD_DIP;
+                    let tab_max_x = clear_r.left - 8.0;
 
                     let mut icon_cache = self.icons.borrow_mut();
                     for tab in &tabs {
@@ -704,7 +807,13 @@ impl IslandState {
                             if active {
                                 rgba(59, 130, 246, 0.92)
                             } else if hovered {
-                                rgba(255, 255, 255, 0.14)
+                                if is_transparent {
+                                    rgba(15, 23, 42, 0.44)
+                                } else {
+                                    rgba(255, 255, 255, 0.14)
+                                }
+                            } else if is_transparent {
+                                rgba(15, 23, 42, 0.30)
                             } else {
                                 rgba(255, 255, 255, 0.07)
                             },
@@ -736,7 +845,7 @@ impl IslandState {
                                 if active {
                                     rgba(255, 255, 255, 1.0)
                                 } else {
-                                    rgba(203, 213, 225, 0.92)
+                                    rgba(226, 232, 240, 0.94)
                                 },
                             );
                         }
@@ -747,18 +856,53 @@ impl IslandState {
                         tx = tr.right + 6.0;
                     }
 
-                    // Divider line under tab bar
+                    // One-click Clear All button ("一键清除") on top-right of tab bar
+                    let clear_hit_i = self.hits.len();
+                    let clear_hovered = self.hover_idx == Some(clear_hit_i);
                     fill_rounded_rect(
                         &rt,
-                        D2D_RECT_F {
-                            left: pill_r.left + PAD_DIP,
-                            top: pill_r.top + TAB_BAR_H_DIP - 4.0,
-                            right: pill_r.right - PAD_DIP,
-                            bottom: pill_r.top + TAB_BAR_H_DIP - 3.0,
+                        clear_r,
+                        9.0,
+                        if clear_hovered {
+                            rgba(239, 68, 68, 0.34)
+                        } else if is_transparent {
+                            rgba(15, 23, 42, 0.34)
+                        } else {
+                            rgba(255, 255, 255, 0.08)
                         },
-                        0.5,
-                        rgba(255, 255, 255, 0.10),
                     );
+                    if let Some(fmt) = &tab_fmt {
+                        draw_text(
+                            &rt,
+                            "一键清除",
+                            fmt,
+                            clear_r,
+                            if clear_hovered {
+                                rgba(254, 202, 202, 0.98)
+                            } else {
+                                rgba(226, 232, 240, 0.90)
+                            },
+                        );
+                    }
+                    self.hits.push(HitRect {
+                        rect: clear_r,
+                        target: HitTarget::ClearAll,
+                    });
+
+                    // Divider line under tab bar
+                    if !is_transparent {
+                        fill_rounded_rect(
+                            &rt,
+                            D2D_RECT_F {
+                                left: pill_r.left + PAD_DIP,
+                                top: pill_r.top + TAB_BAR_H_DIP - 4.0,
+                                right: pill_r.right - PAD_DIP,
+                                bottom: pill_r.top + TAB_BAR_H_DIP - 3.0,
+                            },
+                            0.5,
+                            rgba(255, 255, 255, 0.10),
+                        );
+                    }
 
                     // Clipped scrollable message list
                     let list_top = pill_r.top + TAB_BAR_H_DIP + 2.0;
@@ -786,15 +930,23 @@ impl IslandState {
                             right: pill_r.right - PAD_DIP,
                             bottom: ry + ROW_H_DIP,
                         };
-                        let hit_i = self.hits.len();
-                        let hovered = self.hover_idx == Some(hit_i);
+                        let row_hit_i = self.hits.len();
+                        let ignore_hit_i = row_hit_i + 1;
+                        let row_hovered = self.hover_idx == Some(row_hit_i);
+                        let ignore_hovered = self.hover_idx == Some(ignore_hit_i);
                         if rr.bottom >= list_top - 4.0 && rr.top <= list_bottom + 4.0 {
                             fill_rounded_rect(
                                 &rt,
                                 rr,
                                 12.0,
-                                if hovered {
-                                    rgba(255, 255, 255, 0.13)
+                                if row_hovered {
+                                    if is_transparent {
+                                        rgba(15, 23, 42, 0.48)
+                                    } else {
+                                        rgba(255, 255, 255, 0.13)
+                                    }
+                                } else if is_transparent {
+                                    rgba(15, 23, 42, 0.30)
                                 } else {
                                     rgba(255, 255, 255, 0.06)
                                 },
@@ -823,10 +975,10 @@ impl IslandState {
                             );
 
                             let time_r = D2D_RECT_F {
-                                left: rr.right - 52.0,
-                                top: rr.top + 8.0,
+                                left: rr.right - 56.0,
+                                top: rr.top + 6.0,
                                 right: rr.right - 10.0,
-                                bottom: rr.top + 26.0,
+                                bottom: rr.top + 24.0,
                             };
                             if let Some(fmt) = &time_fmt {
                                 draw_text(
@@ -834,7 +986,38 @@ impl IslandState {
                                     &msg.time_str,
                                     fmt,
                                     time_r,
-                                    rgba(148, 163, 184, 0.85),
+                                    rgba(186, 198, 214, 0.88),
+                                );
+                            }
+
+                            // Per-app Ignore button ("忽略") on lower-right of message row
+                            let ign_r = D2D_RECT_F {
+                                left: rr.right - 56.0,
+                                top: rr.bottom - 26.0,
+                                right: rr.right - 10.0,
+                                bottom: rr.bottom - 6.0,
+                            };
+                            fill_rounded_rect(
+                                &rt,
+                                ign_r,
+                                6.0,
+                                if ignore_hovered {
+                                    rgba(239, 68, 68, 0.38)
+                                } else {
+                                    rgba(255, 255, 255, 0.10)
+                                },
+                            );
+                            if let Some(fmt) = &time_fmt {
+                                draw_text(
+                                    &rt,
+                                    "忽略",
+                                    fmt,
+                                    ign_r,
+                                    if ignore_hovered {
+                                        rgba(254, 202, 202, 0.98)
+                                    } else {
+                                        rgba(226, 232, 240, 0.88)
+                                    },
                                 );
                             }
 
@@ -846,7 +1029,7 @@ impl IslandState {
                                     D2D_RECT_F {
                                         left: ir.right + 12.0,
                                         top: rr.top + 7.0,
-                                        right: time_r.left - 6.0,
+                                        right: time_r.left - 8.0,
                                         bottom: rr.top + 27.0,
                                     },
                                     rgba(248, 250, 252, 0.98),
@@ -860,10 +1043,10 @@ impl IslandState {
                                     D2D_RECT_F {
                                         left: ir.right + 12.0,
                                         top: rr.top + 27.0,
-                                        right: rr.right - 12.0,
+                                        right: ign_r.left - 8.0,
                                         bottom: rr.bottom - 7.0,
                                     },
-                                    rgba(203, 213, 225, 0.82),
+                                    rgba(226, 232, 240, 0.86),
                                 );
                             }
 
@@ -876,6 +1059,20 @@ impl IslandState {
                                 },
                                 target: HitTarget::MessageRow(msg.id),
                             });
+                            if ign_r.bottom > list_top && ign_r.top < list_bottom {
+                                self.hits.push(HitRect {
+                                    rect: D2D_RECT_F {
+                                        left: ign_r.left,
+                                        top: ign_r.top.max(list_top),
+                                        right: ign_r.right,
+                                        bottom: ign_r.bottom.min(list_bottom),
+                                    },
+                                    target: HitTarget::IgnoreApp {
+                                        app_key: msg.app_key.clone(),
+                                        exe_path: msg.exe_path.clone(),
+                                    },
+                                });
+                            }
                         }
                     }
 
@@ -1046,6 +1243,34 @@ unsafe extern "system" fn wnd_proc(
                         st.paint_current();
                         None
                     }
+                    Some(HitTarget::ClearAll) => {
+                        st.messages.clear();
+                        st.selected_app_key = None;
+                        st.expanded = false;
+                        st.scroll_y = 0.0;
+                        st.hover_idx = None;
+                        let _ = KillTimer(hwnd, TIMER_COLLAPSE);
+                        st.start_anim();
+                        st.paint_current();
+                        Some((IslandAction::ClearAll, Rc::clone(&st.on_action)))
+                    }
+                    Some(HitTarget::IgnoreApp { app_key, exe_path }) => {
+                        st.messages
+                            .retain(|m| !m.app_key.eq_ignore_ascii_case(&app_key));
+                        st.ensure_valid_tab();
+                        if st.messages.is_empty() {
+                            st.expanded = false;
+                            st.scroll_y = 0.0;
+                            let _ = KillTimer(hwnd, TIMER_COLLAPSE);
+                        }
+                        st.hover_idx = None;
+                        st.start_anim();
+                        st.paint_current();
+                        Some((
+                            IslandAction::IgnoreApp { app_key, exe_path },
+                            Rc::clone(&st.on_action),
+                        ))
+                    }
                     Some(HitTarget::MessageRow(msg_id)) => {
                         if let Some(pos) = st.messages.iter().position(|m| m.id == msg_id) {
                             let removed = st.messages.remove(pos);
@@ -1071,7 +1296,9 @@ unsafe extern "system" fn wnd_proc(
                 }
             };
             if let Some((action, cb)) = outcome {
-                (cb.borrow_mut())(action);
+                if let Ok(mut f) = cb.try_borrow_mut() {
+                    f(action);
+                }
             }
             return LRESULT(0);
         }

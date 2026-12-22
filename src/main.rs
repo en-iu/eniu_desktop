@@ -15,37 +15,42 @@ mod tray;
 mod wallpaper;
 
 use crate::config::{
-    load_config, save_config, AppConfig, HotkeySpec, MAX_PINNED, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    MOD_WIN,
+    load_config, save_config, AppConfig, DockEdge, HotkeySpec, MAX_PINNED, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT, MOD_WIN,
 };
 use crate::dock_model::{
-    add_hidden_running, build_dock_items, move_pinned, path_key, pin_path_at, unpin_path,
+    add_hidden_running, build_dock_items_with_processes, move_pinned, path_key,
 };
 use crate::dock_window::{DockAction, DockWindow};
 use crate::file_grid::{FileGridEvent, FileGridWindow};
 use crate::island_window::{IslandAction, IslandWindow};
 use crate::settings_window::{HotkeyStatus, SettingsAction, SettingsHost};
 use crate::shell::{
-    activate_app_by_target, activate_or_launch, app_display_name, close_item_windows,
-    executable_for_hwnd, is_auto_start_enabled, open_path, read_window_title_pub,
-    resolve_shortcut_target, reveal_in_explorer, set_auto_start_enabled, to_wide, IconCache,
-    RunningTracker,
+    activate_app_by_target, activate_or_launch, add_shortcut_to_dir, app_display_name,
+    close_item_windows, empty_recycle_bin, executable_for_hwnd, is_auto_start_enabled, open_path,
+    read_window_title_pub, recycle_path, resolve_shortcut_target, reveal_in_explorer,
+    set_auto_start_enabled, to_wide, IconCache, RunningTracker,
 };
 use crate::surface::GraphicsEngine;
-use crate::taskbar::TaskbarManager;
+use crate::taskbar::{emergency_restore_taskbar_visible, TaskbarManager, TASKBAR_GUARD_FLAG};
 use crate::tray::{
     show_tray_menu, TrayIcon, TRAY_CMD_EXIT, TRAY_CMD_OPEN_GRID, TRAY_CMD_SETTINGS,
     TRAY_CMD_SUMMON_DOCK, TRAY_CMD_TOGGLE_TASKBAR, TRAY_CMD_TOGGLE_VIDEO_PAUSE, WM_TRAY_ICON,
 };
-use crate::wallpaper::WallpaperManager;
+use crate::wallpaper::{WallpaperManager, WALLPAPER_WORKER_FLAG, WM_WP_WORKER_HELLO};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Diagnostics::Debug::{
+    SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -58,14 +63,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow,
-    DispatchMessageW, GetForegroundWindow, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, HHOOK, KBDLLHOOKSTRUCT, MSG,
-    OBJID_WINDOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, IsWindowVisible, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, OBJID_WINDOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 const HOST_CLASS: &str = "EniuHostMessageWindow";
@@ -74,8 +79,11 @@ const HOTKEY_TASKBAR_TOGGLE: i32 = 2;
 const HSHELL_FLASH_CODE: u32 = 0x8006;
 
 const WM_REFRESH_REQUEST: u32 = WM_APP + 0x301;
+const WM_SYNC_FILE_GRID_OPEN: u32 = WM_APP + 0x302;
 const TIMER_DEBOUNCE_REFRESH: usize = 0x6001;
 const TIMER_FALLBACK_SYNC: usize = 0x6002;
+const TIMER_TRIM_MEMORY: usize = 0x6003;
+const TIMER_PERIODIC_TRIM: usize = 0x6004;
 
 thread_local! {
     static HOST_HWND_TLS: RefCell<HWND> = RefCell::new(HWND::default());
@@ -89,12 +97,15 @@ thread_local! {
 struct AppController {
     host_hwnd: HWND,
     config: AppConfig,
+    pinned_paths: Vec<String>,
     resolved_targets: Vec<String>,
+    last_dock_dir_sig: Option<(std::path::PathBuf, Option<std::time::SystemTime>)>,
+    icons: Rc<RefCell<IconCache>>,
     tracker: RunningTracker,
     taskbar: TaskbarManager,
     wallpaper: WallpaperManager,
     dock: Option<DockWindow>,
-    file_grid: Option<FileGridWindow>,
+    file_grid: Option<Rc<FileGridWindow>>,
     island: Option<IslandWindow>,
     settings: Option<Rc<SettingsHost>>,
     tray: Option<TrayIcon>,
@@ -110,43 +121,142 @@ fn get_app_ctx() -> Option<Rc<RefCell<AppController>>> {
     APP_CTX_TLS.with(|slot| slot.borrow().as_ref().map(Rc::clone))
 }
 
-pub fn forward_wallpaper_message(msg: u32, target_hwnd: isize) {
-    if let Some(ctx) = get_app_ctx() {
-        if let Ok(mut app) = ctx.try_borrow_mut() {
-            app.wallpaper.handle_message(msg, target_hwnd);
+/// Schedules a debounced non-blocking memory compaction & working-set trim
+/// (e.g. after closing Settings/File Grid or idle transitions).
+pub fn request_memory_trim(delay_ms: u32) {
+    HOST_HWND_TLS.with(|cell| {
+        let host = *cell.borrow();
+        if !host.is_invalid() {
+            unsafe {
+                let _ = SetTimer(host, TIMER_TRIM_MEMORY, delay_ms.max(200), None);
+            }
         }
-    }
+    });
 }
 
-pub fn forward_wallpaper_resize(target_hwnd: isize) {
-    if let Some(ctx) = get_app_ctx() {
-        if let Ok(app) = ctx.try_borrow() {
-            app.wallpaper.on_resize(target_hwnd);
+fn trim_process_memory() {
+    unsafe {
+        if let Ok(heap) = windows::Win32::System::Memory::GetProcessHeap() {
+            let _ = windows::Win32::System::Memory::HeapCompact(
+                heap,
+                windows::Win32::System::Memory::HEAP_FLAGS(0),
+            );
         }
-    }
-}
-
-pub fn forward_wallpaper_paint(target_hwnd: isize) {
-    if let Some(ctx) = get_app_ctx() {
-        if let Ok(app) = ctx.try_borrow() {
-            app.wallpaper.on_paint(target_hwnd);
-        }
+        let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
     }
 }
 
 impl AppController {
-    fn resolve_all_targets(&mut self) {
-        self.resolved_targets = self
-            .config
-            .dock
-            .pinned
-            .iter()
-            .map(|p| resolve_shortcut_target(p))
-            .collect();
+    /// Syncs the left Dock pinned shortcuts from `dock_apps_dir` while preserving
+    /// user custom ordering (`config.dock.pinned`). Returns true if the pinned list changed.
+    fn sync_dock_apps_dir(&mut self, force: bool) -> bool {
+        let dir = self.config.resolved_dock_apps_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+        let sig = (dir.clone(), mtime);
+        if !force && self.last_dock_dir_sig.as_ref() == Some(&sig) && !self.pinned_paths.is_empty()
+        {
+            return false;
+        }
+        self.last_dock_dir_sig = Some(sig);
+
+        let read_entries = |d: &std::path::Path| -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                        continue;
+                    }
+                    if let Some(full) = entry.path().to_str() {
+                        out.push((name, full.to_string()));
+                    }
+                }
+            }
+            out
+        };
+
+        let mut entries = read_entries(&dir);
+
+        // One-time migration: if dock_apps_dir is empty and config has legacy absolute paths,
+        // create real .lnk shortcuts inside dock_apps_dir so everything lives in the folder!
+        if entries.is_empty() && !self.config.dock.pinned.is_empty() {
+            let has_legacy_paths = self
+                .config
+                .dock
+                .pinned
+                .iter()
+                .any(|p| p.contains('\\') || p.contains('/'));
+            if has_legacy_paths {
+                let mut migrated_names = Vec::new();
+                for legacy in &self.config.dock.pinned {
+                    if std::path::Path::new(legacy).exists() {
+                        if let Some(created) = add_shortcut_to_dir(legacy, &dir) {
+                            if let Some(fname) = created.file_name() {
+                                migrated_names.push(fname.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+                if !migrated_names.is_empty() {
+                    self.config.dock.pinned = migrated_names;
+                    let _ = save_config(&self.config);
+                    entries = read_entries(&dir);
+                }
+            }
+        }
+
+        // Order directory entries by custom order in config.dock.pinned
+        let order = &self.config.dock.pinned;
+        entries.sort_by(|a, b| {
+            let pa = order.iter().position(|n| {
+                let n_base = n.rsplit(['\\', '/']).next().unwrap_or(n);
+                n_base.eq_ignore_ascii_case(&a.0)
+            });
+            let pb = order.iter().position(|n| {
+                let n_base = n.rsplit(['\\', '/']).next().unwrap_or(n);
+                n_base.eq_ignore_ascii_case(&b.0)
+            });
+            match (pa, pb) {
+                (Some(ia), Some(ib)) => ia.cmp(&ib),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
+            }
+        });
+        if entries.len() > MAX_PINNED {
+            entries.truncate(MAX_PINNED);
+        }
+
+        let next_names: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
+        if next_names != self.config.dock.pinned {
+            self.config.dock.pinned = next_names;
+            let _ = save_config(&self.config);
+        }
+
+        let next_paths: Vec<String> = entries.into_iter().map(|(_, full)| full).collect();
+        if next_paths != self.pinned_paths {
+            self.pinned_paths = next_paths;
+            self.resolved_targets = self
+                .pinned_paths
+                .iter()
+                .map(|p| resolve_shortcut_target(p))
+                .collect();
+            return true;
+        }
+        false
     }
 
     fn refresh_dock(&mut self) {
-        let running = self.tracker.enumerate(self.config.dock.show_background_apps);
+        self.sync_dock_apps_dir(false);
+        let (running, live_processes) = self
+            .tracker
+            .enumerate_snapshot(self.config.dock.show_background_apps);
 
         // Detect unread message count increases for background/inactive apps -> push to Dynamic Island
         let fg_key = executable_for_hwnd(unsafe { GetForegroundWindow() }).map(|p| path_key(&p));
@@ -158,7 +268,10 @@ impl AppController {
             }
             active_keys.insert(k.clone());
             let prev = self.last_unread_by_app.get(&k).copied().unwrap_or(0);
-            if app.unread_count > prev && fg_key.as_deref() != Some(k.as_str()) {
+            if app.unread_count > prev
+                && fg_key.as_deref() != Some(k.as_str())
+                && !self.config.island.is_app_ignored(&app.executable)
+            {
                 if let Some(island) = &self.island {
                     let name = app_display_name(&app.executable);
                     let summary = format!("有 {} 条未读消息 · 点击打开", app.unread_count);
@@ -175,12 +288,14 @@ impl AppController {
         }
         self.last_unread_by_app.retain(|k, _| active_keys.contains(k));
 
-        let items = build_dock_items(
-            &self.config.dock.pinned,
+        let items = build_dock_items_with_processes(
+            &self.pinned_paths,
             &self.resolved_targets,
             &running,
+            &live_processes,
             self.config.dock.show_running,
             &self.config.dock.hidden_running,
+            self.config.file_grid.enabled,
         );
         if let Some(dock) = &self.dock {
             dock.set_config_and_items(self.config.dock.clone(), items);
@@ -198,6 +313,9 @@ impl AppController {
         let Some(exe) = executable_for_hwnd(flash_hwnd) else {
             return;
         };
+        if self.config.island.is_app_ignored(&exe) {
+            return;
+        }
         let app_key = path_key(&exe);
         if app_key.is_empty() {
             return;
@@ -226,51 +344,6 @@ impl AppController {
         };
         if let Some(island) = &self.island {
             island.push_message(app_key, exe, app_name, summary, flash_hwnd.0 as isize);
-        }
-    }
-
-    fn send_test_island_messages(&mut self) {
-        let Some(island) = &self.island else {
-            return;
-        };
-        // Pick up to 2 real installed/running apps so icons & click-to-open work genuinely
-        let running = self.tracker.enumerate(true);
-        let mut samples: Vec<(String, String, String, isize)> = Vec::new();
-        for app in running.iter().take(2) {
-            let k = path_key(&app.executable);
-            if !k.is_empty() {
-                samples.push((
-                    k,
-                    app.executable.clone(),
-                    app_display_name(&app.executable),
-                    app.front_window,
-                ));
-            }
-        }
-        if samples.is_empty() {
-            for p in self.resolved_targets.iter().take(2) {
-                let k = path_key(p);
-                if !k.is_empty() {
-                    samples.push((k, p.clone(), app_display_name(p), 0));
-                }
-            }
-        }
-        if samples.is_empty() {
-            samples.push((
-                "demo:wechat".to_string(),
-                String::new(),
-                "微信".to_string(),
-                0,
-            ));
-            samples.push(("demo:qq".to_string(), String::new(), "QQ".to_string(), 0));
-        }
-        for (i, (k, exe, name, hwnd)) in samples.into_iter().enumerate() {
-            let msg = if i == 0 {
-                "收到一条测试消息 · 点击打开".to_string()
-            } else {
-                "有新的软件提醒 · 点击打开".to_string()
-            };
-            island.push_message(k, exe, name, msg, hwnd);
         }
     }
 
@@ -343,7 +416,8 @@ impl AppController {
 
     fn apply_config(&mut self, mut next: AppConfig) {
         next.sanitize();
-        let pinned_changed = next.dock.pinned != self.config.dock.pinned;
+        let pinned_changed = next.dock.pinned != self.config.dock.pinned
+            || next.dock.storage_dir != self.config.dock.storage_dir;
         let hotkeys_changed = next.dock.hotkey_enabled != self.config.dock.hotkey_enabled
             || next.dock.summon_hotkey != self.config.dock.summon_hotkey
             || next.taskbar.hotkey_enabled != self.config.taskbar.hotkey_enabled
@@ -360,10 +434,15 @@ impl AppController {
         let _ = save_config(&self.config);
 
         if pinned_changed {
-            self.resolve_all_targets();
+            self.pinned_paths.clear();
+            self.last_dock_dir_sig = None;
+            self.sync_dock_apps_dir(true);
         }
         if taskbar_changed {
             self.taskbar.apply(self.config.taskbar.clone());
+            if let Some(dock) = &self.dock {
+                dock.animate_for_taskbar_hidden(Some(self.taskbar.is_fully_hidden()));
+            }
         }
         if wallpaper_changed {
             self.wallpaper.apply(self.config.wallpaper.clone());
@@ -377,6 +456,12 @@ impl AppController {
             self.register_hotkeys();
         }
         if let Some(fg) = &self.file_grid {
+            if !self.config.file_grid.enabled && fg.is_visible() {
+                fg.hide();
+                if let Some(dock) = &self.dock {
+                    dock.set_file_grid_open(false);
+                }
+            }
             fg.update_settings(
                 self.config.resolved_file_grid_dir(),
                 self.config.file_grid.clone(),
@@ -394,35 +479,20 @@ impl AppController {
         self.config.taskbar = self.taskbar.config().clone();
         self.config.taskbar.fully_hidden = hidden;
         let _ = save_config(&self.config);
+        if let Some(dock) = &self.dock {
+            dock.animate_for_taskbar_hidden(Some(hidden));
+        }
         if let Some(settings) = &self.settings {
             settings.sync_config(self.config.clone(), self.hotkey_status);
         }
-        // Re-align dock with updated work area after short delay
-        self.schedule_refresh(180);
+        // Re-sync with actual Windows work area once Explorer finishes animating
+        self.schedule_refresh(260);
     }
 
     fn toggle_dock_summon(&mut self) {
         if let Some(dock) = &self.dock {
-            let summoned = dock.toggle_summon();
-            if !summoned {
-                if let Some(fg) = &self.file_grid {
-                    fg.hide();
-                }
-                dock.set_file_grid_open(false);
-            }
+            let _ = dock.toggle_summon();
         }
-    }
-
-    fn toggle_file_grid(&mut self) {
-        let Some(dock) = &self.dock else {
-            return;
-        };
-        let Some(fg) = &self.file_grid else {
-            return;
-        };
-        let anchor = dock.file_grid_anchor_rect();
-        fg.toggle_at(anchor, self.config.dock.edge);
-        dock.set_file_grid_open(fg.is_visible());
     }
 
     fn schedule_refresh(&mut self, delay_ms: u32) {
@@ -436,34 +506,11 @@ impl AppController {
 
     fn handle_dock_action(&mut self, action: DockAction) {
         match action {
-            DockAction::ActivateItem(item) => {
-                if let Some(dock) = &self.dock {
-                    dock.dismiss_summon();
-                }
-                if let Some(fg) = &self.file_grid {
-                    fg.hide();
-                }
-                if let Some(island) = &self.island {
-                    let target = if !item.running_program.is_empty() {
-                        &item.running_program
-                    } else if !item.target.is_empty() {
-                        &item.target
-                    } else {
-                        &item.path
-                    };
-                    let key = path_key(target);
-                    island.clear_app(&key);
-                }
-                activate_or_launch(&item);
-                self.schedule_refresh(150);
+            DockAction::ActivateItem(_) => {
+                // Handled detached outside AppController borrow via activate_item_detached()
             }
-            DockAction::ToggleFileGrid(anchor, edge) => {
-                if let Some(fg) = &self.file_grid {
-                    fg.toggle_at(anchor, edge);
-                    if let Some(dock) = &self.dock {
-                        dock.set_file_grid_open(fg.is_visible());
-                    }
-                }
+            DockAction::ToggleFileGrid(_, _) => {
+                // Handled detached outside AppController borrow via toggle_file_grid_detached()
             }
             DockAction::OpenFileGridDir => {
                 let dir = self.config.resolved_file_grid_dir();
@@ -473,24 +520,15 @@ impl AppController {
                 }
             }
             DockAction::PinPathAt(path, slot) => {
-                let mut cfg = self.config.clone();
-                if pin_path_at(&mut cfg.dock.pinned, &path, slot, MAX_PINNED) {
-                    self.apply_config(cfg);
-                }
+                self.pin_paths_to_dock_dir(&[path], slot);
             }
             DockAction::DropFilesToDock(paths, slot) => {
-                let mut cfg = self.config.clone();
-                let mut changed = false;
-                for (offset, p) in paths.iter().enumerate() {
-                    if pin_path_at(&mut cfg.dock.pinned, p, slot + offset, MAX_PINNED) {
-                        changed = true;
-                    }
-                }
-                if changed {
-                    self.apply_config(cfg);
-                }
+                self.pin_paths_to_dock_dir(&paths, slot);
             }
             DockAction::DropFilesToFileGrid(paths, force_move) => {
+                if !self.config.file_grid.enabled {
+                    return;
+                }
                 if let Some(fg) = &self.file_grid {
                     let imported = fg.import_external_paths(&paths, force_move);
                     if imported > 0 && !fg.is_visible() {
@@ -502,10 +540,30 @@ impl AppController {
                 }
             }
             DockAction::UnpinPath(path) => {
-                let mut cfg = self.config.clone();
-                if unpin_path(&mut cfg.dock.pinned, &path) {
-                    self.apply_config(cfg);
+                let dir = self.config.resolved_dock_apps_dir();
+                let p = std::path::Path::new(&path);
+                let in_dock_dir = match (std::fs::canonicalize(p), std::fs::canonicalize(&dir)) {
+                    (Ok(cp), Ok(cd)) => cp.parent() == Some(cd.as_path()),
+                    _ => false,
+                };
+                if in_dock_dir {
+                    let lower = path.to_ascii_lowercase();
+                    if lower.ends_with(".lnk") || lower.ends_with(".url") {
+                        let _ = std::fs::remove_file(p);
+                    } else {
+                        let _ = recycle_path(p);
+                    }
                 }
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone());
+                let mut cfg = self.config.clone();
+                cfg.dock.pinned.retain(|n| {
+                    let base = n.rsplit(['\\', '/']).next().unwrap_or(n);
+                    !base.eq_ignore_ascii_case(&fname) && path_key(n) != path_key(&path)
+                });
+                self.apply_config(cfg);
             }
             DockAction::MovePinned(from, to) => {
                 let mut cfg = self.config.clone();
@@ -524,10 +582,54 @@ impl AppController {
                     self.apply_config(cfg);
                 }
             }
+            DockAction::EmptyRecycleBin(_) => {
+                // Handled detached outside AppController borrow via empty_recycle_bin_detached()
+            }
             DockAction::OpenSettings => {
                 // Handled after dropping AppController borrow via helper below
             }
             DockAction::ToggleTaskbarHidden => self.toggle_taskbar_hidden(),
+        }
+    }
+
+    fn pin_paths_to_dock_dir(&mut self, paths: &[String], slot: usize) {
+        let dir = self.config.resolved_dock_apps_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = self.config.clone();
+        let mut changed = false;
+
+        for (offset, raw) in paths.iter().enumerate() {
+            let target_key = path_key(&resolve_shortcut_target(raw));
+            let raw_key = path_key(raw);
+            // If this app/shortcut already exists in dock_apps_dir, simply reorder it to `slot`
+            if let Some(existing_idx) = self.pinned_paths.iter().enumerate().position(|(i, p)| {
+                let tk = self
+                    .resolved_targets
+                    .get(i)
+                    .map(|t| path_key(t))
+                    .unwrap_or_default();
+                path_key(p) == raw_key || (!target_key.is_empty() && tk == target_key)
+            }) {
+                let dest = (slot + offset).min(cfg.dock.pinned.len().saturating_sub(1));
+                if move_pinned(&mut cfg.dock.pinned, existing_idx, dest) {
+                    changed = true;
+                }
+                continue;
+            }
+            if cfg.dock.pinned.len() >= MAX_PINNED {
+                break;
+            }
+            if let Some(created) = add_shortcut_to_dir(raw, &dir) {
+                if let Some(fname) = created.file_name() {
+                    let name_str = fname.to_string_lossy().to_string();
+                    let insert_at = (slot + offset).min(cfg.dock.pinned.len());
+                    cfg.dock.pinned.insert(insert_at, name_str);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.apply_config(cfg);
         }
     }
 
@@ -539,6 +641,16 @@ impl AppController {
                 if let Some(settings) = &self.settings {
                     settings.sync_config(self.config.clone(), self.hotkey_status);
                 }
+            }
+            FileGridEvent::OrderChanged(order) => {
+                self.config.file_grid.custom_order = order;
+                let _ = save_config(&self.config);
+            }
+            FileGridEvent::Closed => {
+                if let Some(dock) = &self.dock {
+                    dock.set_file_grid_open(false);
+                }
+                request_memory_trim(1200);
             }
         }
     }
@@ -572,15 +684,32 @@ impl AppController {
                 activate_app_by_target(&exe_path, &cand_windows, hint_hwnd);
                 self.schedule_refresh(150);
             }
+            IslandAction::IgnoreApp { app_key, exe_path } => {
+                let mut cfg = self.config.clone();
+                let target = if !exe_path.is_empty() {
+                    exe_path.as_str()
+                } else {
+                    app_key.as_str()
+                };
+                let changed = cfg.island.add_ignored_app(target);
+                if let Some(island) = &self.island {
+                    island.clear_app(&app_key);
+                }
+                if changed {
+                    self.apply_config(cfg);
+                }
+            }
+            IslandAction::ClearAll => {
+                if let Some(island) = &self.island {
+                    island.clear_all();
+                }
+            }
         }
     }
 
     fn handle_settings_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::ConfigChanged(cfg) => self.apply_config(cfg),
-            SettingsAction::ToggleTaskbarNow => self.toggle_taskbar_hidden(),
-            SettingsAction::OpenFileGridNow => self.toggle_file_grid(),
-            SettingsAction::SendTestIslandMessage => self.send_test_island_messages(),
             SettingsAction::RecordingStateChanged(active) => {
                 self.recording_hotkeys = active;
                 self.register_hotkeys();
@@ -595,6 +724,8 @@ impl AppController {
         unsafe {
             let _ = KillTimer(self.host_hwnd, TIMER_DEBOUNCE_REFRESH);
             let _ = KillTimer(self.host_hwnd, TIMER_FALLBACK_SYNC);
+            let _ = KillTimer(self.host_hwnd, TIMER_TRIM_MEMORY);
+            let _ = KillTimer(self.host_hwnd, TIMER_PERIODIC_TRIM);
             let _ = UnregisterHotKey(self.host_hwnd, HOTKEY_DOCK_SUMMON);
             let _ = UnregisterHotKey(self.host_hwnd, HOTKEY_TASKBAR_TOGGLE);
             let _ = DeregisterShellHookWindow(self.host_hwnd);
@@ -682,6 +813,10 @@ unsafe extern "system" fn win_event_cb(
     _time: u32,
 ) {
     if event >= EVENT_OBJECT_CREATE && (id_object != OBJID_WINDOW.0 || id_child != 0) {
+        return;
+    }
+    // Skip noisy title/name updates on invisible background windows
+    if event == EVENT_OBJECT_NAMECHANGE && !IsWindowVisible(hwnd).as_bool() {
         return;
     }
     HOST_HWND_TLS.with(|cell| {
@@ -784,12 +919,13 @@ unsafe extern "system" fn host_wnd_proc(
                     let cmd = show_tray_menu(host, hidden, &dh, &th, vid, paused);
                     if cmd == TRAY_CMD_SETTINGS {
                         open_settings_detached();
+                    } else if cmd == TRAY_CMD_OPEN_GRID {
+                        toggle_file_grid_detached(None);
                     } else if cmd != 0 {
                         if let Some(ctx) = get_app_ctx() {
                             if let Ok(mut app) = ctx.try_borrow_mut() {
                                 match cmd {
                                     TRAY_CMD_SUMMON_DOCK => app.toggle_dock_summon(),
-                                    TRAY_CMD_OPEN_GRID => app.toggle_file_grid(),
                                     TRAY_CMD_TOGGLE_VIDEO_PAUSE => {
                                         app.wallpaper.toggle_video_pause();
                                     }
@@ -799,6 +935,25 @@ unsafe extern "system" fn host_wnd_proc(
                                 }
                             }
                         }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_WP_WORKER_HELLO => {
+            if let Some(ctx) = get_app_ctx() {
+                if let Ok(mut app) = ctx.try_borrow_mut() {
+                    app.wallpaper
+                        .on_worker_hello(wparam.0, HWND(lparam.0 as *mut c_void));
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_SYNC_FILE_GRID_OPEN => {
+            if let Some(ctx) = get_app_ctx() {
+                if let Ok(app) = ctx.try_borrow() {
+                    if let (Some(fg), Some(dock)) = (&app.file_grid, &app.dock) {
+                        dock.set_file_grid_open(fg.is_visible());
                     }
                 }
             }
@@ -824,7 +979,7 @@ unsafe extern "system" fn host_wnd_proc(
                             }
                         }
                     }
-                    app.schedule_refresh(120);
+                    app.schedule_refresh(180);
                 }
             }
             return LRESULT(0);
@@ -836,7 +991,6 @@ unsafe extern "system" fn host_wnd_proc(
                     if let Ok(mut app) = ctx.try_borrow_mut() {
                         app.refresh_queued = false;
                         app.refresh_dock();
-                        app.taskbar.refresh();
                         app.wallpaper.tick();
                     }
                 }
@@ -849,18 +1003,64 @@ unsafe extern "system" fn host_wnd_proc(
                                 dock.set_file_grid_open(fg.is_visible());
                             }
                         }
+                        if app.sync_dock_apps_dir(false) {
+                            app.refresh_dock();
+                        }
                         app.taskbar.refresh();
                         app.wallpaper.tick();
                     }
                 }
                 return LRESULT(0);
+            } else if wparam.0 == TIMER_TRIM_MEMORY {
+                let _ = KillTimer(hwnd, TIMER_TRIM_MEMORY);
+                if let Some(ctx) = get_app_ctx() {
+                    if let Ok(app) = ctx.try_borrow() {
+                        let busy = app.dock.as_ref().map(|d| d.is_animating()).unwrap_or(false)
+                            || app.island.as_ref().map(|i| i.is_animating()).unwrap_or(false);
+                        if !busy {
+                            trim_process_memory();
+                        }
+                    }
+                }
+                return LRESULT(0);
+            } else if wparam.0 == TIMER_PERIODIC_TRIM {
+                if let Some(ctx) = get_app_ctx() {
+                    if let Ok(app) = ctx.try_borrow() {
+                        let busy = app.dock.as_ref().map(|d| d.is_animating()).unwrap_or(false)
+                            || app.island.as_ref().map(|i| i.is_animating()).unwrap_or(false)
+                            || app.file_grid.as_ref().map(|f| f.is_visible()).unwrap_or(false);
+                        if !busy {
+                            trim_process_memory();
+                        }
+                    }
+                }
+                return LRESULT(0);
             }
+        }
+        WM_CLOSE => {
+            emergency_restore_taskbar_visible();
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                if let Some(ctx) = get_app_ctx() {
+                    if let Ok(mut app) = ctx.try_borrow_mut() {
+                        app.shutdown();
+                    }
+                }
+                emergency_restore_taskbar_visible();
+            }
+            return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             if let Some(ctx) = get_app_ctx() {
                 if let Ok(mut app) = ctx.try_borrow_mut() {
                     app.taskbar.refresh();
                     app.wallpaper.on_display_change();
+                    if let Some(dock) = &app.dock {
+                        dock.animate_for_taskbar_hidden(Some(app.taskbar.is_fully_hidden()));
+                    }
                     if let Some(island) = &app.island {
                         island.reposition();
                     }
@@ -889,8 +1089,98 @@ fn open_settings_detached() {
     }
 }
 
+fn toggle_file_grid_detached(anchor_override: Option<(RECT, DockEdge)>) {
+    let snapshot = get_app_ctx().and_then(|ctx| {
+        let app = ctx.try_borrow().ok()?;
+        if !app.config.file_grid.enabled {
+            return None;
+        }
+        let fg = Rc::clone(app.file_grid.as_ref()?);
+        let (anchor, edge) = match anchor_override {
+            Some(pair) => pair,
+            None => (app.dock.as_ref()?.file_grid_anchor_rect(), app.config.dock.edge),
+        };
+        Some((fg, anchor, edge))
+    });
+    if let Some((fg, anchor, edge)) = snapshot {
+        fg.toggle_at(anchor, edge);
+        let visible = fg.is_visible();
+        if let Some(ctx) = get_app_ctx() {
+            if let Ok(app) = ctx.try_borrow() {
+                if let Some(dock) = &app.dock {
+                    dock.set_file_grid_open(visible);
+                }
+            }
+        }
+    }
+}
+
+fn activate_item_detached(item: crate::dock_model::DockItem) {
+    if let Some(ctx) = get_app_ctx() {
+        if let Ok(app) = ctx.try_borrow() {
+            if let Some(dock) = &app.dock {
+                dock.dismiss_summon();
+            }
+            if let Some(island) = &app.island {
+                let target = if !item.running_program.is_empty() {
+                    &item.running_program
+                } else if !item.target.is_empty() {
+                    &item.target
+                } else {
+                    &item.path
+                };
+                let key = path_key(target);
+                island.clear_app(&key);
+            }
+        }
+    }
+    // Run ShellExecuteW / native activation with ZERO AppController borrow held so
+    // any COM/STA message pump inside ShellExecuteW (e.g. Recycle Bin) never re-enters a borrow.
+    activate_or_launch(&item);
+    if let Some(ctx) = get_app_ctx() {
+        if let Ok(mut app) = ctx.try_borrow_mut() {
+            app.schedule_refresh(150);
+        }
+    }
+}
+
+fn empty_recycle_bin_detached(path: String) {
+    let host_hwnd = get_app_ctx().and_then(|ctx| ctx.try_borrow().ok().map(|app| app.host_hwnd));
+    let Some(host) = host_hwnd else {
+        return;
+    };
+    if empty_recycle_bin(host) {
+        if let Some(ctx) = get_app_ctx() {
+            if let Ok(mut app) = ctx.try_borrow_mut() {
+                app.icons.borrow_mut().invalidate(&path);
+                app.schedule_refresh(120);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn unhandled_exception_filter(_info: *const EXCEPTION_POINTERS) -> i32 {
+    emergency_restore_taskbar_visible();
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
 fn main() {
+    let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.len() > 1 && cli_args[1] == WALLPAPER_WORKER_FLAG {
+        crate::wallpaper::run_wallpaper_worker(&cli_args[2..]);
+        return;
+    }
+    if cli_args.len() > 1 && cli_args[1] == TASKBAR_GUARD_FLAG {
+        crate::taskbar::run_taskbar_guard(&cli_args[2..]);
+        return;
+    }
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+    }
+
     std::panic::set_hook(Box::new(|info| {
+        emergency_restore_taskbar_visible();
         let path = crate::config::app_data_dir().join("crash.log");
         let _ = std::fs::create_dir_all(crate::config::app_data_dir());
         let _ = std::fs::write(&path, format!("{}\n", info));
@@ -919,7 +1209,7 @@ fn main() {
         return;
     };
     let gfx = Rc::new(gfx);
-    let icons = Rc::new(RefCell::new(IconCache::new(128)));
+    let icons = Rc::new(RefCell::new(IconCache::new(48)));
 
     // Register TaskbarCreated broadcast
     let tb_created_name = to_wide("TaskbarCreated");
@@ -979,12 +1269,15 @@ fn main() {
     }
     config.system.auto_start = reg_autostart;
     let taskbar_mgr = TaskbarManager::new(config.taskbar.clone());
-    let wallpaper_mgr = WallpaperManager::new(config.wallpaper.clone());
+    let wallpaper_mgr = WallpaperManager::new(host_hwnd, config.wallpaper.clone());
 
     let app = Rc::new(RefCell::new(AppController {
         host_hwnd,
         config: config.clone(),
+        pinned_paths: Vec::new(),
         resolved_targets: Vec::new(),
+        last_dock_dir_sig: None,
+        icons: Rc::clone(&icons),
         tracker: RunningTracker::new(),
         taskbar: taskbar_mgr,
         wallpaper: wallpaper_mgr,
@@ -1005,11 +1298,29 @@ fn main() {
     // Build DockWindow
     let app_for_dock = Rc::clone(&app);
     let dock_cb: Rc<RefCell<dyn FnMut(DockAction)>> = Rc::new(RefCell::new(move |action| {
-        if matches!(action, DockAction::OpenSettings) {
-            open_settings_detached();
-            return;
+        match action {
+            DockAction::OpenSettings => {
+                open_settings_detached();
+                return;
+            }
+            DockAction::ToggleFileGrid(anchor, edge) => {
+                toggle_file_grid_detached(Some((anchor, edge)));
+                return;
+            }
+            DockAction::ActivateItem(item) => {
+                activate_item_detached(item);
+                return;
+            }
+            DockAction::EmptyRecycleBin(path) => {
+                empty_recycle_bin_detached(path);
+                return;
+            }
+            other => {
+                if let Ok(mut app) = app_for_dock.try_borrow_mut() {
+                    app.handle_dock_action(other);
+                }
+            }
         }
-        app_for_dock.borrow_mut().handle_dock_action(action);
     }));
     let dock_win = DockWindow::new(
         config.dock.clone(),
@@ -1022,7 +1333,18 @@ fn main() {
     // Build FileGridWindow
     let app_for_fg = Rc::clone(&app);
     let fg_cb: Rc<RefCell<dyn FnMut(FileGridEvent)>> = Rc::new(RefCell::new(move |ev| {
-        app_for_fg.borrow_mut().handle_file_grid_event(ev);
+        if let Ok(mut app) = app_for_fg.try_borrow_mut() {
+            app.handle_file_grid_event(ev);
+        } else if matches!(ev, FileGridEvent::Closed) {
+            HOST_HWND_TLS.with(|cell| {
+                let host = *cell.borrow();
+                if !host.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(host, WM_SYNC_FILE_GRID_OPEN, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+        }
     }));
     let fg_win = FileGridWindow::new(
         config.resolved_file_grid_dir(),
@@ -1032,12 +1354,15 @@ fn main() {
         Rc::clone(&icons),
         fg_cb,
     )
-    .ok();
+    .ok()
+    .map(Rc::new);
 
     // Build IslandWindow (Message-only Dynamic Island)
     let app_for_island = Rc::clone(&app);
     let island_cb: Rc<RefCell<dyn FnMut(IslandAction)>> = Rc::new(RefCell::new(move |action| {
-        app_for_island.borrow_mut().handle_island_action(action);
+        if let Ok(mut app) = app_for_island.try_borrow_mut() {
+            app.handle_island_action(action);
+        }
     }));
     let island_win = IslandWindow::new(
         config.island.clone(),
@@ -1051,7 +1376,9 @@ fn main() {
     let app_for_settings = Rc::clone(&app);
     let settings_cb: Rc<RefCell<dyn FnMut(SettingsAction)>> =
         Rc::new(RefCell::new(move |action| {
-            app_for_settings.borrow_mut().handle_settings_action(action);
+            if let Ok(mut app) = app_for_settings.try_borrow_mut() {
+                app.handle_settings_action(action);
+            }
         }));
     let settings_host = Rc::new(SettingsHost::new(Rc::clone(&gfx), settings_cb));
 
@@ -1065,10 +1392,13 @@ fn main() {
         st.island = island_win;
         st.settings = Some(settings_host);
         st.tray = Some(tray);
-        st.resolve_all_targets();
+        st.sync_dock_apps_dir(true);
         st.register_hotkeys();
         let tb_cfg = st.config.taskbar.clone();
         st.taskbar.apply(tb_cfg);
+        if let Some(dock) = &st.dock {
+            dock.animate_for_taskbar_hidden(Some(st.taskbar.is_fully_hidden()));
+        }
         let wp_cfg = st.config.wallpaper.clone();
         st.wallpaper.apply(wp_cfg);
         st.refresh_dock();
@@ -1092,9 +1422,11 @@ fn main() {
         }
     }
 
-    // Gentle 3-second fallback sync (keeps taskbar transparent if Explorer resets accent)
+    // Gentle 3-second fallback sync + startup trim + 60-second idle memory compaction
     unsafe {
         let _ = SetTimer(host_hwnd, TIMER_FALLBACK_SYNC, 3000, None);
+        let _ = SetTimer(host_hwnd, TIMER_TRIM_MEMORY, 2500, None);
+        let _ = SetTimer(host_hwnd, TIMER_PERIODIC_TRIM, 60_000, None);
     }
 
     // Standard Win32 message loop (0% CPU when idle)
@@ -1123,7 +1455,7 @@ fn main() {
 mod integration_tests {
     use super::*;
     use crate::config::{AppConfig, DockEdge, DockMaterial, WallpaperFit};
-    use crate::dock_model::RunningApp;
+    use crate::dock_model::{build_dock_items, RunningApp};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
 
@@ -1245,15 +1577,22 @@ mod integration_tests {
         assert!(is_user_installed_app(r"C:\Program Files\Tencent\QQ\QQ.exe"));
         assert!(is_user_installed_app(r"D:\Software\WeChat\WeChat.exe"));
 
-        // Every discovered running/background app must carry its real restorable window handle
+        // Foreground running apps must carry a real window handle; tray-only background apps
+        // (e.g. Electron/Qt apps whose UI window is destroyed when closed to tray) may have 0.
         let mut tracker = RunningTracker::new();
-        for app in tracker.enumerate(true) {
-            assert_ne!(
-                app.front_window, 0,
-                "running app {} must have a valid front_window handle",
-                app.executable
-            );
-            assert!(!app.windows.is_empty());
+        let (running, live_procs) = tracker.enumerate_snapshot(true);
+        assert!(!live_procs.is_empty());
+        for app in &running {
+            assert!(!app.executable.is_empty());
+            assert!(!app.name.is_empty());
+            if !app.is_background {
+                assert_ne!(
+                    app.front_window, 0,
+                    "visible running app {} must have a valid front_window handle",
+                    app.executable
+                );
+                assert!(!app.windows.is_empty());
+            }
         }
     }
 
@@ -1284,6 +1623,7 @@ mod integration_tests {
             }],
             true,
             &[],
+            true,
         );
         dock.set_config_and_items(dock_cfg.clone(), items);
         assert!(dock.toggle_summon());
@@ -1601,5 +1941,305 @@ mod integration_tests {
         unsafe {
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn island_config_ignore_transparent_and_absolute_pos() {
+        let mut cfg = AppConfig::default();
+        cfg.island.style = crate::config::IslandStyle::Transparent;
+        cfg.island.custom_position = true;
+        cfg.island.screen_index = 2;
+        cfg.island.pos_x = 640;
+        cfg.island.pos_y = 320;
+        assert!(cfg.island.add_ignored_app(r"C:\Program Files\WeChat\WeChat.exe"));
+        assert!(!cfg.island.add_ignored_app("wechat.exe"));
+        assert!(cfg.island.is_app_ignored(r"D:\Apps\WECHAT.EXE"));
+        assert!(!cfg.island.is_app_ignored(r"C:\Windows\notepad.exe"));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        parsed.sanitize();
+        assert_eq!(parsed.island.style, crate::config::IslandStyle::Transparent);
+        assert!(parsed.island.custom_position);
+        assert_eq!(parsed.island.screen_index, 2);
+        assert_eq!(parsed.island.pos_x, 640);
+        assert_eq!(parsed.island.pos_y, 320);
+        assert_eq!(parsed.island.ignored_apps, vec!["wechat.exe".to_string()]);
+        assert!(parsed.island.remove_ignored_app("WECHAT.EXE"));
+        assert!(!parsed.island.is_app_ignored("wechat.exe"));
+    }
+
+    #[test]
+    fn island_clear_all_returns_to_idle_clock_pill() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let gfx = Rc::new(GraphicsEngine::new().expect("gfx init"));
+        let icons = Rc::new(RefCell::new(IconCache::new(16)));
+        let cb: Rc<RefCell<dyn FnMut(IslandAction)>> = Rc::new(RefCell::new(|_| {}));
+        let mut cfg = crate::config::IslandConfig::default();
+        cfg.style = crate::config::IslandStyle::Transparent;
+        cfg.custom_position = true;
+        cfg.pos_x = 240;
+        cfg.pos_y = 120;
+        let island = IslandWindow::new(cfg, gfx, icons, cb).expect("island create");
+        assert!(island.is_visible());
+        island.push_message(
+            "a.exe".into(),
+            "a.exe".into(),
+            "AppA".into(),
+            "msg 1".into(),
+            0,
+        );
+        island.push_message(
+            "b.exe".into(),
+            "b.exe".into(),
+            "AppB".into(),
+            "msg 2".into(),
+            0,
+        );
+        assert_eq!(island.message_count(), 2);
+        island.clear_all();
+        assert_eq!(island.message_count(), 0);
+        assert!(island.is_visible());
+        drop(island);
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_e2e_win11_pure_transparent_taskbar() {
+        let mut tb_cfg = AppConfig::default().taskbar;
+        tb_cfg.enabled = true;
+        tb_cfg.fully_hidden = false;
+        tb_cfg.transparent = true;
+        let mut tb = TaskbarManager::new(tb_cfg.clone());
+        tb.apply(tb_cfg);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let (stage, applied, hr, hwnd) = tb.tap_diagnostics();
+        eprintln!(
+            "TAP_DIAG_ON: stage={} applied={} hr=0x{:08X} tap_hwnd=0x{:X}",
+            stage, applied, hr, hwnd
+        );
+        assert_eq!(stage, 5, "TAP did not reach Ready stage (hr=0x{:08X})", hr);
+        assert!(hwnd != 0, "TAP message window HWND missing");
+        assert!(applied >= 2, "Expected >=2 XAML taskbar elements (BackgroundFill/Stroke), got {}", applied);
+
+        // Cleanly restore before exit
+        tb.restore_all();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    #[test]
+    fn dock_apps_dir_file_grid_toggle_and_recycle_bin_detection() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.file_grid.enabled);
+        assert!(cfg.resolved_dock_apps_dir().ends_with("dock_apps"));
+
+        cfg.dock.storage_dir = Some(r"D:\CustomDockApps".to_string());
+        assert_eq!(
+            cfg.resolved_dock_apps_dir(),
+            std::path::PathBuf::from(r"D:\CustomDockApps")
+        );
+
+        // When file_grid.enabled == false, Dock omits FileGrid item
+        let items_off = build_dock_items(&[], &[], &[], false, &[], false);
+        assert!(items_off.is_empty());
+        let items_on = build_dock_items(&[], &[], &[], false, &[], true);
+        assert_eq!(items_on.len(), 1);
+        assert_eq!(items_on[0].kind, crate::dock_model::DockItemKind::FileGrid);
+
+        // Recycle Bin detection
+        assert!(crate::shell::is_recycle_bin_path(
+            r"shell:::{645FF040-5081-101B-9F08-00AA002F954E}",
+            ""
+        ));
+        assert!(crate::shell::is_recycle_bin_path(r"C:\dock_apps\回收站.lnk", ""));
+        assert!(crate::shell::is_recycle_bin_path(
+            r"C:\dock_apps\Recycle Bin.lnk",
+            ""
+        ));
+        assert!(!crate::shell::is_recycle_bin_path(
+            r"C:\Windows\notepad.exe",
+            r"C:\Windows\notepad.exe"
+        ));
+    }
+
+    #[test]
+    fn file_grid_reentrant_toggle_and_hide_never_panics() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let gfx = Rc::new(GraphicsEngine::new().expect("d2d gfx"));
+        let icons = Rc::new(RefCell::new(IconCache::new(32)));
+        let shared = Rc::new(RefCell::new(0u32));
+        let shared_cb = Rc::clone(&shared);
+        let cb: Rc<RefCell<dyn FnMut(FileGridEvent)>> = Rc::new(RefCell::new(move |ev| {
+            if matches!(ev, FileGridEvent::Closed) {
+                if let Ok(mut guard) = shared_cb.try_borrow_mut() {
+                    *guard += 1;
+                }
+            }
+        }));
+        let tmp_dir = std::env::temp_dir().join("eniu_test_file_grid_reentrant");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let fg = FileGridWindow::new(
+            tmp_dir.clone(),
+            crate::config::FileGridConfig::default(),
+            DockMaterial::Frosted,
+            gfx,
+            icons,
+            cb,
+        )
+        .expect("file grid window");
+
+        let anchor = RECT {
+            left: 600,
+            top: 960,
+            right: 660,
+            bottom: 1020,
+        };
+        // Simulate holding a RefCell borrow while toggling/showing/hiding File Grid
+        {
+            let _held_borrow = shared.borrow_mut();
+            fg.toggle_at(anchor, DockEdge::Bottom);
+            pump_messages();
+            assert!(fg.is_visible());
+            // Losing window activation (e.g. moving mouse quickly over another app) must NOT hide File Grid
+            let fg_cls = to_wide("EniuFileGridWindow");
+            if let Ok(fg_hwnd) = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    PCWSTR(fg_cls.as_ptr()),
+                    PCWSTR::null(),
+                )
+            } {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        fg_hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            pump_messages();
+            assert!(
+                fg.is_visible(),
+                "File Grid must remain visible on WM_ACTIVATE(WA_INACTIVE) without outside click"
+            );
+            fg.hide();
+            pump_messages();
+            assert!(!fg.is_visible());
+        }
+        // Programmatic show_at + hide must never fire spurious Closed callbacks
+        assert_eq!(*shared.borrow(), 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dc_layered_surface_preserves_premultiplied_alpha() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let gfx = GraphicsEngine::new().expect("d2d gfx");
+        let mut surface = crate::surface::LayeredSurface::new();
+        let rt = surface.ensure_size(&gfx, 64, 64, 96.0).expect("dc surface").clone();
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            crate::surface::fill_rounded_rect(
+                &rt,
+                windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: 16.0,
+                    top: 16.0,
+                    right: 48.0,
+                    bottom: 48.0,
+                },
+                4.0,
+                crate::surface::rgba(255, 128, 0, 0.5),
+            );
+            rt.EndDraw(None, None).expect("end draw");
+        }
+        // Outside painted rect must be completely transparent
+        assert_eq!(surface.debug_pixel(2, 2), Some([0, 0, 0, 0]));
+        // Inside painted rect must carry premultiplied translucent BGRA (~alpha 128)
+        let center = surface.debug_pixel(32, 32).expect("center pixel");
+        assert!(center[3] >= 120 && center[3] <= 136, "expected alpha ~128, got {:?}", center);
+        assert!(center[2] >= 120 && center[2] <= 136, "expected premul R ~128, got {:?}", center);
+        assert!(center[1] >= 58 && center[1] <= 70, "expected premul G ~64, got {:?}", center);
+        assert_eq!(center[0], 0, "expected B == 0, got {:?}", center);
+        surface.release();
+    }
+
+    #[test]
+    fn dock_click_debounce_collapses_rapid_clicks_within_1s() {
+        let mut last = None;
+        let t0 = Instant::now();
+        // 1st click on Recycle Bin -> allowed
+        assert!(!crate::dock_window::should_debounce_key(
+            &mut last,
+            "pin|recycle_bin",
+            t0
+        ));
+        // Double-click / triple-click within 1000ms -> debounced
+        assert!(crate::dock_window::should_debounce_key(
+            &mut last,
+            "pin|recycle_bin",
+            t0 + std::time::Duration::from_millis(120)
+        ));
+        assert!(crate::dock_window::should_debounce_key(
+            &mut last,
+            "pin|recycle_bin",
+            t0 + std::time::Duration::from_millis(999)
+        ));
+        // Click after >= 1000ms -> allowed again
+        assert!(!crate::dock_window::should_debounce_key(
+            &mut last,
+            "pin|recycle_bin",
+            t0 + std::time::Duration::from_millis(1000)
+        ));
+        // Clicking a different icon immediately -> allowed
+        assert!(!crate::dock_window::should_debounce_key(
+            &mut last,
+            "pin|chrome",
+            t0 + std::time::Duration::from_millis(1050)
+        ));
+    }
+
+    #[test]
+    fn island_manual_position_input_clamps_to_display_bounds() {
+        // 1920x1080 @ 96 DPI (1.0x): idle pill is 88x32 -> max is 1832 x 1048
+        let (mx1, my1) = crate::settings_window::island_max_bounds(1920, 1080, 96.0);
+        assert_eq!((mx1, my1), (1832, 1048));
+        // 2560x1440 @ 144 DPI (1.5x): idle pill is 132x48 -> max is 2428 x 1392
+        let (mx2, my2) = crate::settings_window::island_max_bounds(2560, 1440, 144.0);
+        assert_eq!((mx2, my2), (2428, 1392));
+
+        // Clamping: empty / negative -> 0, overflow / above max -> max, valid -> exact
+        assert_eq!(crate::settings_window::clamp_island_axis_input("", mx2), 0);
+        assert_eq!(
+            crate::settings_window::clamp_island_axis_input("-50", mx2),
+            0
+        );
+        assert_eq!(crate::settings_window::clamp_island_axis_input("0", mx2), 0);
+        assert_eq!(
+            crate::settings_window::clamp_island_axis_input("1280", mx2),
+            1280
+        );
+        assert_eq!(
+            crate::settings_window::clamp_island_axis_input("2560", mx2),
+            2428
+        );
+        assert_eq!(
+            crate::settings_window::clamp_island_axis_input("9999999999999", mx2),
+            2428
+        );
     }
 }

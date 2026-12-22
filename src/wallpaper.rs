@@ -1,43 +1,130 @@
 use crate::config::{WallpaperConfig, WallpaperFit};
 use crate::shell::{from_wide_slice, to_wide};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
-use windows::core::{implement, PCWSTR, PROPVARIANT};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use std::process::{Child, Command};
+use std::sync::Once;
+use std::time::Instant;
+use windows::core::{implement, Interface, BSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, HBRUSH, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MFPCreateMediaPlayer,
-    MFVideoARMode_None, MFVideoNormalizedRect, MFP_EVENT_HEADER, MFP_EVENT_TYPE_MEDIAITEM_SET,
-    MFP_EVENT_TYPE_PLAYBACK_ENDED, MFP_OPTION_NONE, MFP_POSITIONTYPE_100NS,
+    CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
+    IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
+    MFARGB, MFCreateAttributes, MFCreateDXGIDeviceManager, MFStartup, MFVideoNormalizedRect,
+    MFSTARTUP_LITE, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_REAL_TIME_MODE, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_STRETCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GetClassNameW, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, RegisterClassExW,
-    SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HTTRANSPARENT, HWND_BOTTOM,
-    MA_NOACTIVATE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SIZE,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+    FindWindowW, GetClassNameW, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HTTRANSPARENT, HWND_BOTTOM, MA_NOACTIVATE, MSG,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+pub const WALLPAPER_WORKER_FLAG: &str = "--wallpaper-worker";
+pub const WM_WP_WORKER_HELLO: u32 = WM_APP + 0x411;
 
 const VIDEO_WALLPAPER_CLASS: &str = "EniuVideoWallpaperHost";
 const MONITORINFOF_PRIMARY: u32 = 0x0000_0001;
 const WM_WP_MEDIA_SET: u32 = WM_APP + 0x410;
-const WM_WP_MEDIA_ENDED: u32 = WM_APP + 0x411;
+const WM_WP_CMD_PAUSE: u32 = WM_APP + 0x420;
+const WM_WP_CMD_AUDIO: u32 = WM_APP + 0x421;
+const WM_WP_CMD_REPOSITION: u32 = WM_APP + 0x422;
+const WM_WP_CMD_GET_TIME: u32 = WM_APP + 0x423;
+const WM_WP_CMD_QUIT: u32 = WM_APP + 0x424;
+const TIMER_WORKER_WATCHDOG: usize = 0x7401;
+const TIMER_WORKER_TRIM: usize = 0x7402;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Seconds of continuous desktop occlusion before terminating the isolated video worker
+/// process so Windows reclaims 100% of D3D11/DXVA/MF private memory (~170 MB) and threads.
+const AUTO_SUSPEND_DELAY_SECS: u64 = 10;
+
+static MF_INIT_ONCE: Once = Once::new();
+
+fn ensure_mf_started() {
+    MF_INIT_ONCE.call_once(|| unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    });
+}
+
+fn create_dxgi_video_manager() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
+    ensure_mf_started();
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    ];
+    unsafe {
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .ok()?;
+        let device = device?;
+        if let Ok(mt) = device.cast::<ID3D10Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let mut reset_token = 0u32;
+        let mut mgr: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).ok()?;
+        let mgr = mgr?;
+        mgr.ResetDevice(&device, reset_token).ok()?;
+        Some((device, mgr))
+    }
+}
 
 /// Computes a center-cropped normalized source rectangle (`object-fit: cover`)
 /// so any video aspect ratio fills 100% of the target monitor with zero black bars and zero distortion.
@@ -167,130 +254,201 @@ pub fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-#[implement(IMFPMediaPlayerCallback)]
-struct MediaCallback {
+#[implement(IMFMediaEngineNotify)]
+struct MediaEngineNotify {
     notify_hwnd: isize,
 }
 
-impl IMFPMediaPlayerCallback_Impl for MediaCallback_Impl {
-    fn OnMediaPlayerEvent(&self, peventheader: *const MFP_EVENT_HEADER) {
-        if peventheader.is_null() {
-            return;
-        }
-        let ev = unsafe { (*peventheader).eEventType };
-        let hwnd = HWND(self.notify_hwnd as *mut c_void);
-        if ev == MFP_EVENT_TYPE_MEDIAITEM_SET {
+impl IMFMediaEngineNotify_Impl for MediaEngineNotify_Impl {
+    fn EventNotify(&self, event: u32, _param1: usize, _param2: u32) -> windows::core::Result<()> {
+        if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32
+        {
+            let hwnd = HWND(self.notify_hwnd as *mut c_void);
             unsafe {
                 let _ = PostMessageW(hwnd, WM_WP_MEDIA_SET, WPARAM(0), LPARAM(self.notify_hwnd));
             }
-        } else if ev == MFP_EVENT_TYPE_PLAYBACK_ENDED {
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_WP_MEDIA_ENDED, WPARAM(0), LPARAM(self.notify_hwnd));
-            }
         }
+        Ok(())
     }
 }
 
-struct VideoSession {
-    hwnd: HWND,
-    player: IMFPMediaPlayer,
+fn create_worker_job() -> HANDLE {
+    unsafe {
+        let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else {
+            return HANDLE::default();
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        job
+    }
+}
+
+struct WorkerSession {
+    screen_index: usize,
+    child: Option<Child>,
+    worker_hwnd: HWND,
     path: String,
     bounds: RECT,
     user_paused: bool,
     auto_paused: bool,
+    covered_since: Option<Instant>,
+    saved_time_ms: u64,
 }
 
-impl VideoSession {
-    fn apply_cover_fill(&self) {
-        unsafe {
-            // Disable EVR letterboxing/pillarboxing so the video always covers 100% of the monitor
-            let _ = self.player.SetAspectRatioMode(MFVideoARMode_None.0 as u32);
-            let mut native_sz = SIZE::default();
-            let mut ar_sz = SIZE::default();
-            let mon_w = (self.bounds.right - self.bounds.left).max(1) as f32;
-            let mon_h = (self.bounds.bottom - self.bounds.top).max(1) as f32;
-            let src_rect = if self
-                .player
-                .GetNativeVideoSize(Some(&mut native_sz), Some(&mut ar_sz))
-                .is_ok()
-            {
-                let (vw, vh) = if ar_sz.cx > 0 && ar_sz.cy > 0 {
-                    (ar_sz.cx as f32, ar_sz.cy as f32)
-                } else {
-                    (native_sz.cx as f32, native_sz.cy as f32)
-                };
-                compute_cover_source_rect(vw, vh, mon_w, mon_h)
+impl WorkerSession {
+    fn is_worker_alive(&mut self) -> bool {
+        let Some(child) = &mut self.child else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.child = None;
+                self.worker_hwnd = HWND::default();
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn send_pause(&self) {
+        if !self.worker_hwnd.is_invalid() && unsafe { IsWindow(self.worker_hwnd).as_bool() } {
+            let paused = if self.user_paused || self.auto_paused {
+                1usize
             } else {
-                MFVideoNormalizedRect {
-                    left: 0.0,
-                    top: 0.0,
-                    right: 1.0,
-                    bottom: 1.0,
-                }
+                0usize
             };
-            let _ = self.player.SetVideoSourceRect(&src_rect);
-            let _ = self.player.UpdateVideo();
-        }
-    }
-
-    fn update_video(&self) {
-        unsafe {
-            let _ = self.player.UpdateVideo();
-        }
-    }
-
-    fn apply_audio(&self, muted: bool, volume: i32) {
-        unsafe {
-            let _ = self.player.SetMute(muted || volume <= 0);
-            let vol = (volume as f32 / 100.0).clamp(0.0, 1.0);
-            let _ = self.player.SetVolume(vol);
-        }
-    }
-
-    fn sync_playback(&self) {
-        unsafe {
-            if self.user_paused || self.auto_paused {
-                let _ = self.player.Pause();
-            } else {
-                let _ = self.player.Play();
+            unsafe {
+                let _ = PostMessageW(self.worker_hwnd, WM_WP_CMD_PAUSE, WPARAM(paused), LPARAM(0));
             }
         }
     }
 
-    fn restart_loop(&self) {
-        if self.user_paused || self.auto_paused {
-            return;
-        }
-        unsafe {
-            let zero = PROPVARIANT::from(0i64);
-            let _ = self.player.SetPosition(&MFP_POSITIONTYPE_100NS, &zero);
-            let _ = self.player.Play();
+    fn send_audio(&self, muted: bool, volume: i32) {
+        if !self.worker_hwnd.is_invalid() && unsafe { IsWindow(self.worker_hwnd).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(
+                    self.worker_hwnd,
+                    WM_WP_CMD_AUDIO,
+                    WPARAM(usize::from(muted)),
+                    LPARAM(volume as isize),
+                );
+            }
         }
     }
 
-    fn shutdown(self) {
-        unsafe {
-            let _ = self.player.Shutdown();
-            if IsWindow(self.hwnd).as_bool() {
-                let _ = DestroyWindow(self.hwnd);
+    fn send_reposition(&self) {
+        if !self.worker_hwnd.is_invalid() && unsafe { IsWindow(self.worker_hwnd).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(
+                    self.worker_hwnd,
+                    WM_WP_CMD_REPOSITION,
+                    WPARAM(self.screen_index),
+                    LPARAM(0),
+                );
             }
         }
-        refresh_desktop_surface();
     }
+
+    fn stop_worker(&mut self, capture_time: bool) -> bool {
+        let had_worker = self.child.is_some();
+        if !self.worker_hwnd.is_invalid() && unsafe { IsWindow(self.worker_hwnd).as_bool() } {
+            if capture_time {
+                let mut ms_res: usize = 0;
+                let ok = unsafe {
+                    SendMessageTimeoutW(
+                        self.worker_hwnd,
+                        WM_WP_CMD_GET_TIME,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                        250,
+                        Some(&mut ms_res),
+                    )
+                };
+                if ok.0 != 0 && ms_res > 0 {
+                    self.saved_time_ms = ms_res as u64;
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(self.worker_hwnd, WM_WP_CMD_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        self.worker_hwnd = HWND::default();
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + std::time::Duration::from_millis(350);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            refresh_desktop_surface();
+        }
+        had_worker
+    }
+}
+
+fn spawn_video_worker(
+    job: HANDLE,
+    host_hwnd: HWND,
+    screen_index: usize,
+    bounds: RECT,
+    muted: bool,
+    volume: i32,
+    seek_ms: u64,
+    path: &str,
+) -> Option<Child> {
+    let exe = std::env::current_exe().ok()?;
+    let child = Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg(WALLPAPER_WORKER_FLAG)
+        .arg(screen_index.to_string())
+        .arg((host_hwnd.0 as isize).to_string())
+        .arg(bounds.left.to_string())
+        .arg(bounds.top.to_string())
+        .arg(bounds.right.to_string())
+        .arg(bounds.bottom.to_string())
+        .arg(if muted { "1" } else { "0" })
+        .arg(volume.to_string())
+        .arg(seek_ms.to_string())
+        .arg(path)
+        .spawn()
+        .ok()?;
+    if !job.is_invalid() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
+        }
+    }
+    Some(child)
 }
 
 pub struct WallpaperManager {
+    host_hwnd: HWND,
+    job: HANDLE,
     config: WallpaperConfig,
     /// Original system wallpaper per monitor index (1-based)
     original_wallpapers: HashMap<usize, String>,
-    /// Active dynamic video sessions keyed by 1-based screen index
-    videos: HashMap<usize, VideoSession>,
+    /// Active/suspended isolated dynamic video worker sessions keyed by 1-based screen index
+    videos: HashMap<usize, WorkerSession>,
     /// Last applied static image & fit per 1-based screen index
     last_static: HashMap<usize, (String, WallpaperFit)>,
 }
 
 impl WallpaperManager {
-    pub fn new(config: WallpaperConfig) -> Self {
+    pub fn new(host_hwnd: HWND, config: WallpaperConfig) -> Self {
         let mut original_wallpapers = HashMap::new();
         for mon in enumerate_monitors() {
             if let Some(p) = read_system_wallpaper_for_rect(mon.bounds) {
@@ -298,6 +456,8 @@ impl WallpaperManager {
             }
         }
         Self {
+            host_hwnd,
+            job: create_worker_job(),
             config,
             original_wallpapers,
             videos: HashMap::new(),
@@ -318,8 +478,8 @@ impl WallpaperManager {
             .filter(|k| !active_indices.contains(k))
             .collect();
         for k in stale {
-            if let Some(v) = self.videos.remove(&k) {
-                v.shutdown();
+            if let Some(mut v) = self.videos.remove(&k) {
+                v.stop_worker(false);
             }
         }
 
@@ -332,8 +492,8 @@ impl WallpaperManager {
 
             let Some(raw_path) = assigned else {
                 // Screen has no active wallpaper assigned -> stop video & restore original static wallpaper
-                if let Some(v) = self.videos.remove(&mon.index) {
-                    v.shutdown();
+                if let Some(mut v) = self.videos.remove(&mon.index) {
+                    v.stop_worker(false);
                 }
                 if self.last_static.remove(&mon.index).is_some() {
                     if let Some(orig) = self.original_wallpapers.get(&mon.index) {
@@ -353,8 +513,8 @@ impl WallpaperManager {
                 self.last_static.remove(&mon.index);
                 self.apply_video_for_monitor(&mon, &raw_path);
             } else if is_image_path(&raw_path) {
-                if let Some(v) = self.videos.remove(&mon.index) {
-                    v.shutdown();
+                if let Some(mut v) = self.videos.remove(&mon.index) {
+                    v.stop_worker(false);
                 }
                 let key = (raw_path.clone(), self.config.fit);
                 if self.last_static.get(&mon.index) != Some(&key) {
@@ -371,6 +531,14 @@ impl WallpaperManager {
         }
     }
 
+    pub fn on_worker_hello(&mut self, screen_index: usize, worker_hwnd: HWND) {
+        if let Some(v) = self.videos.get_mut(&screen_index) {
+            v.worker_hwnd = worker_hwnd;
+            v.send_audio(self.config.muted, self.config.volume);
+            v.send_pause();
+        }
+    }
+
     pub fn is_video_active(&self) -> bool {
         !self.videos.is_empty()
     }
@@ -383,29 +551,88 @@ impl WallpaperManager {
         let next = !self.is_video_paused();
         for v in self.videos.values_mut() {
             v.user_paused = next;
-            v.sync_playback();
+            v.send_pause();
         }
         next
     }
 
-    /// Periodic tick: per-monitor occlusion auto-pause for dynamic video wallpapers.
+    /// Periodic tick: per-monitor occlusion auto-pause + isolated worker suspend/resume
+    /// so Windows reclaims 100% of GPU/MF video RAM (~170 MB) when desktop is covered.
     pub fn tick(&mut self) {
-        if !self.videos.is_empty() {
-            if self.config.pause_when_covered {
-                for v in self.videos.values_mut() {
-                    let covered = is_rect_covered(v.bounds);
-                    if v.auto_paused != covered {
-                        v.auto_paused = covered;
-                        v.sync_playback();
+        if self.videos.is_empty() {
+            return;
+        }
+        let mut need_resume: Vec<usize> = Vec::new();
+
+        if self.config.pause_when_covered {
+            for (&idx, v) in self.videos.iter_mut() {
+                let covered = is_rect_covered(v.bounds);
+                if covered {
+                    if !v.auto_paused {
+                        v.auto_paused = true;
+                        v.covered_since = Some(Instant::now());
+                        v.send_pause();
+                    } else if v.is_worker_alive() {
+                        let since = *v.covered_since.get_or_insert_with(Instant::now);
+                        if since.elapsed().as_secs() >= AUTO_SUSPEND_DELAY_SECS {
+                            v.stop_worker(true);
+                        }
                     }
-                }
-            } else {
-                for v in self.videos.values_mut() {
+                } else {
+                    v.covered_since = None;
                     if v.auto_paused {
                         v.auto_paused = false;
-                        v.sync_playback();
+                        if v.is_worker_alive() {
+                            v.send_pause();
+                        } else {
+                            need_resume.push(idx);
+                        }
+                    } else if !v.is_worker_alive() {
+                        need_resume.push(idx);
                     }
                 }
+            }
+        } else {
+            for (&idx, v) in self.videos.iter_mut() {
+                v.covered_since = None;
+                if v.auto_paused {
+                    v.auto_paused = false;
+                }
+                if v.is_worker_alive() {
+                    v.send_pause();
+                } else {
+                    need_resume.push(idx);
+                }
+            }
+        }
+
+        for idx in need_resume {
+            self.resume_suspended_session(idx);
+        }
+    }
+
+    fn resume_suspended_session(&mut self, screen_index: usize) {
+        let Some((bounds, saved_ms, path)) = self.videos.get(&screen_index).map(|v| {
+            (v.bounds, v.saved_time_ms, v.path.clone())
+        }) else {
+            return;
+        };
+        if !Path::new(&path).exists() {
+            return;
+        }
+        if let Some(child) = spawn_video_worker(
+            self.job,
+            self.host_hwnd,
+            screen_index,
+            bounds,
+            self.config.muted,
+            self.config.volume,
+            saved_ms,
+            &path,
+        ) {
+            if let Some(v) = self.videos.get_mut(&screen_index) {
+                v.child = Some(child);
+                v.worker_hwnd = HWND::default();
             }
         }
     }
@@ -415,24 +642,10 @@ impl WallpaperManager {
             return;
         }
         let monitors = enumerate_monitors();
-        let parent = find_desktop_parent(false);
-        if parent.parent.is_invalid() {
-            return;
-        }
         for mon in monitors {
             if let Some(v) = self.videos.get_mut(&mon.index) {
-                let bounds_changed = v.bounds != mon.bounds;
-                let parent_changed = unsafe { GetParent(v.hwnd).ok() != Some(parent.parent) };
-                if bounds_changed || parent_changed {
-                    v.bounds = mon.bounds;
-                    if parent_changed {
-                        unsafe {
-                            let _ = SetParent(v.hwnd, parent.parent);
-                        }
-                    }
-                    position_video_window(v.hwnd, &parent, mon.bounds);
-                    v.apply_cover_fill();
-                }
+                v.bounds = mon.bounds;
+                v.send_reposition();
             }
         }
     }
@@ -446,140 +659,330 @@ impl WallpaperManager {
         }
     }
 
-    pub fn handle_message(&mut self, msg: u32, target_hwnd: isize) -> bool {
-        let Some(v) = self
-            .videos
-            .values()
-            .find(|s| s.hwnd.0 as isize == target_hwnd)
-        else {
-            return false;
-        };
-        match msg {
-            WM_WP_MEDIA_SET => {
-                v.apply_cover_fill();
-                v.apply_audio(self.config.muted, self.config.volume);
-                v.sync_playback();
-                true
-            }
-            WM_WP_MEDIA_ENDED => {
-                v.restart_loop();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub fn on_resize(&self, target_hwnd: isize) {
-        if let Some(v) = self
-            .videos
-            .values()
-            .find(|s| s.hwnd.0 as isize == target_hwnd)
-        {
-            v.update_video();
-        }
-    }
-
-    pub fn on_paint(&self, target_hwnd: isize) {
-        if let Some(v) = self
-            .videos
-            .values()
-            .find(|s| s.hwnd.0 as isize == target_hwnd)
-        {
-            // While playing, EVR drives its own vsync presentation; calling UpdateVideo()
-            // during active playback fights the presenter and causes flicker. Only refresh when paused.
-            if v.user_paused || v.auto_paused {
-                v.update_video();
-            }
-        }
-    }
-
     pub fn stop_all_videos(&mut self) {
-        let sessions: Vec<VideoSession> = self.videos.drain().map(|(_, v)| v).collect();
-        for s in sessions {
-            s.shutdown();
+        let mut sessions: Vec<WorkerSession> = self.videos.drain().map(|(_, v)| v).collect();
+        for s in &mut sessions {
+            s.stop_worker(false);
         }
     }
 
     fn apply_video_for_monitor(&mut self, mon: &DisplayMonitorInfo, path: &str) {
         if let Some(v) = self.videos.get_mut(&mon.index) {
-            if v.path.eq_ignore_ascii_case(path) && unsafe { IsWindow(v.hwnd).as_bool() } {
-                if v.bounds != mon.bounds {
-                    v.bounds = mon.bounds;
-                    let parent = find_desktop_parent(false);
-                    if !parent.parent.is_invalid() {
-                        position_video_window(v.hwnd, &parent, mon.bounds);
-                    }
-                    v.apply_cover_fill();
+            if v.path.eq_ignore_ascii_case(path) {
+                let bounds_changed = v.bounds != mon.bounds;
+                v.bounds = mon.bounds;
+                if bounds_changed {
+                    v.send_reposition();
                 }
-                v.apply_audio(self.config.muted, self.config.volume);
-                if !self.config.pause_when_covered && v.auto_paused {
+                v.send_audio(self.config.muted, self.config.volume);
+                if !self.config.pause_when_covered {
                     v.auto_paused = false;
-                    v.sync_playback();
+                    v.covered_since = None;
+                    if v.is_worker_alive() {
+                        v.send_pause();
+                    } else {
+                        self.resume_suspended_session(mon.index);
+                    }
                 }
                 return;
             }
         }
 
-        if let Some(old) = self.videos.remove(&mon.index) {
-            old.shutdown();
+        if let Some(mut old) = self.videos.remove(&mon.index) {
+            old.stop_worker(false);
         }
 
-        let parent = find_desktop_parent(true);
-        if parent.parent.is_invalid() {
+        let covered = self.config.pause_when_covered && is_rect_covered(mon.bounds);
+        if covered {
+            // Desktop is already fully covered (e.g. launching into a maximized app):
+            // defer spawning the video worker until uncovered -> main eniu stays ~5-15 MB!
+            self.videos.insert(
+                mon.index,
+                WorkerSession {
+                    screen_index: mon.index,
+                    child: None,
+                    worker_hwnd: HWND::default(),
+                    path: path.to_string(),
+                    bounds: mon.bounds,
+                    user_paused: false,
+                    auto_paused: true,
+                    covered_since: Some(Instant::now()),
+                    saved_time_ms: 0,
+                },
+            );
             return;
         }
-        let Some(hwnd) = create_video_host_window(&parent, mon.bounds) else {
-            return;
-        };
 
-        let callback: IMFPMediaPlayerCallback = MediaCallback {
-            notify_hwnd: hwnd.0 as isize,
-        }
-        .into();
-
-        let url = to_wide(path);
-        let mut player_out: Option<IMFPMediaPlayer> = None;
-        let created = unsafe {
-            MFPCreateMediaPlayer(
-                PCWSTR(url.as_ptr()),
-                true,
-                MFP_OPTION_NONE,
-                &callback,
-                hwnd,
-                Some(&mut player_out),
-            )
-        };
-        if created.is_err() {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            return;
-        }
-        let Some(player) = player_out else {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            return;
-        };
-
-        let session = VideoSession {
-            hwnd,
-            player,
-            path: path.to_string(),
-            bounds: mon.bounds,
-            user_paused: false,
-            auto_paused: false,
-        };
-        session.apply_cover_fill();
-        session.apply_audio(self.config.muted, self.config.volume);
-        session.sync_playback();
-        self.videos.insert(mon.index, session);
+        let child = spawn_video_worker(
+            self.job,
+            self.host_hwnd,
+            mon.index,
+            mon.bounds,
+            self.config.muted,
+            self.config.volume,
+            0,
+            path,
+        );
+        self.videos.insert(
+            mon.index,
+            WorkerSession {
+                screen_index: mon.index,
+                child,
+                worker_hwnd: HWND::default(),
+                path: path.to_string(),
+                bounds: mon.bounds,
+                user_paused: false,
+                auto_paused: false,
+                covered_since: None,
+                saved_time_ms: 0,
+            },
+        );
     }
 }
 
 impl Drop for WallpaperManager {
     fn drop(&mut self) {
         self.stop_all_videos();
+        if !self.job.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.job);
+            }
+            self.job = HANDLE::default();
+        }
+    }
+}
+
+struct WorkerRuntime {
+    hwnd: HWND,
+    host_hwnd: HWND,
+    screen_index: usize,
+    bounds: RECT,
+    dxgi_video: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
+    engine: IMFMediaEngineEx,
+    paused: bool,
+    pending_seek_secs: Option<f64>,
+}
+
+impl WorkerRuntime {
+    fn apply_cover_fill(&self) {
+        unsafe {
+            let mut client = RECT::default();
+            let dst = if GetClientRect(self.hwnd, &mut client).is_ok()
+                && client.right > client.left
+                && client.bottom > client.top
+            {
+                client
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: (self.bounds.right - self.bounds.left).max(1),
+                    bottom: (self.bounds.bottom - self.bounds.top).max(1),
+                }
+            };
+            let mon_w = (dst.right - dst.left).max(1) as f32;
+            let mon_h = (dst.bottom - dst.top).max(1) as f32;
+            let mut vw = 0u32;
+            let mut vh = 0u32;
+            let src_rect = if self
+                .engine
+                .GetNativeVideoSize(Some(&mut vw), Some(&mut vh))
+                .is_ok()
+                && vw > 0
+                && vh > 0
+            {
+                compute_cover_source_rect(vw as f32, vh as f32, mon_w, mon_h)
+            } else {
+                MFVideoNormalizedRect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 1.0,
+                    bottom: 1.0,
+                }
+            };
+            let border = MFARGB {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbAlpha: 255,
+            };
+            let _ = self
+                .engine
+                .UpdateVideoStream(Some(&src_rect), Some(&dst), Some(&border));
+        }
+    }
+
+    fn trim_worker_memory(&self) {
+        if let Some((device, _)) = &self.dxgi_video {
+            if let Ok(dxgi3) = device.cast::<IDXGIDevice3>() {
+                unsafe {
+                    dxgi3.Trim();
+                }
+            }
+        }
+        unsafe {
+            if let Ok(heap) = windows::Win32::System::Memory::GetProcessHeap() {
+                let _ = windows::Win32::System::Memory::HeapCompact(
+                    heap,
+                    windows::Win32::System::Memory::HEAP_FLAGS(0),
+                );
+            }
+            let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            );
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_STATE: RefCell<Option<WorkerRuntime>> = const { RefCell::new(None) };
+}
+
+fn build_media_engine(
+    hwnd: HWND,
+    path: &str,
+    muted: bool,
+    volume: i32,
+    dxgi_video: &Option<(ID3D11Device, IMFDXGIDeviceManager)>,
+) -> windows::core::Result<IMFMediaEngineEx> {
+    let callback: IMFMediaEngineNotify = MediaEngineNotify {
+        notify_hwnd: hwnd.0 as isize,
+    }
+    .into();
+
+    unsafe {
+        let mut attrs_opt: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs_opt, 3)?;
+        let attrs = attrs_opt.ok_or(windows::core::Error::from_win32())?;
+        attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &callback)?;
+        attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, hwnd.0 as usize as u64)?;
+        if let Some((_, mgr)) = dxgi_video {
+            let _ = attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, mgr);
+        }
+
+        let factory: IMFMediaEngineClassFactory = CoCreateInstance(
+            &CLSID_MFMediaEngineClassFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )?;
+        let base: IMFMediaEngine =
+            factory.CreateInstance(MF_MEDIA_ENGINE_REAL_TIME_MODE.0 as u32, &attrs)?;
+        let ex: IMFMediaEngineEx = base.cast()?;
+        let _ = ex.SetLoop(true);
+        let _ = ex.SetMuted(muted || volume <= 0);
+        let _ = ex.SetVolume((volume as f64 / 100.0).clamp(0.0, 1.0));
+        let src_bstr = BSTR::from(path);
+        ex.SetSource(&src_bstr)?;
+        let _ = ex.Load();
+        Ok(ex)
+    }
+}
+
+/// Entry point for the isolated `--wallpaper-worker` subprocess.
+/// Keeps all MediaFoundation / D3D11 / DXVA driver memory completely out of main `eniu.exe`,
+/// so suspending or stopping video wallpapers returns 100% of video RAM to Windows instantly.
+pub fn run_wallpaper_worker(args: &[String]) {
+    if args.len() < 10 {
+        return;
+    }
+    let screen_index: usize = args[0].parse().unwrap_or(1);
+    let host_hwnd = HWND(args[1].parse::<isize>().unwrap_or(0) as *mut c_void);
+    let bounds = RECT {
+        left: args[2].parse().unwrap_or(0),
+        top: args[3].parse().unwrap_or(0),
+        right: args[4].parse().unwrap_or(1920),
+        bottom: args[5].parse().unwrap_or(1080),
+    };
+    let muted = args[6] != "0";
+    let volume: i32 = args[7].parse().unwrap_or(0);
+    let seek_ms: u64 = args[8].parse().unwrap_or(0);
+    let path = args[9..].join(" ");
+    if path.is_empty() || !Path::new(&path).exists() {
+        return;
+    }
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let parent = find_desktop_parent(true);
+    if parent.parent.is_invalid() {
+        unsafe { CoUninitialize() };
+        return;
+    }
+    let Some(hwnd) = create_video_host_window(&parent, bounds) else {
+        unsafe { CoUninitialize() };
+        return;
+    };
+    // Keep hidden until WM_WP_MEDIA_SET decodes the first frame -> zero black flash
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+
+    ensure_mf_started();
+    let dxgi_video = create_dxgi_video_manager();
+    let Ok(engine) = build_media_engine(hwnd, &path, muted, volume, &dxgi_video) else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            CoUninitialize();
+        }
+        return;
+    };
+
+    let rt = WorkerRuntime {
+        hwnd,
+        host_hwnd,
+        screen_index,
+        bounds,
+        dxgi_video,
+        engine,
+        paused: false,
+        pending_seek_secs: if seek_ms > 50 {
+            Some(seek_ms as f64 / 1000.0)
+        } else {
+            None
+        },
+    };
+    rt.apply_cover_fill();
+    WORKER_STATE.with(|slot| *slot.borrow_mut() = Some(rt));
+
+    unsafe {
+        if !host_hwnd.is_invalid() {
+            let _ = PostMessageW(
+                host_hwnd,
+                WM_WP_WORKER_HELLO,
+                WPARAM(screen_index),
+                LPARAM(hwnd.0 as isize),
+            );
+        }
+        let _ = SetTimer(hwnd, TIMER_WORKER_WATCHDOG, 3000, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = KillTimer(hwnd, TIMER_WORKER_WATCHDOG);
+        let _ = KillTimer(hwnd, TIMER_WORKER_TRIM);
+    }
+
+    WORKER_STATE.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().take() {
+            unsafe {
+                let _ = rt.engine.Shutdown();
+                if IsWindow(rt.hwnd).as_bool() {
+                    let _ = DestroyWindow(rt.hwnd);
+                }
+            }
+        }
+    });
+    unsafe {
+        CoUninitialize();
     }
 }
 
@@ -983,19 +1386,149 @@ unsafe extern "system" fn video_wnd_proc(
     match msg {
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_WP_MEDIA_SET | WM_WP_MEDIA_ENDED => {
-            crate::forward_wallpaper_message(msg, lparam.0);
+        WM_WP_MEDIA_SET => {
+            WORKER_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if let Some(seek_to) = rt.pending_seek_secs.take() {
+                            let _ = rt.engine.SetCurrentTime(seek_to);
+                        }
+                        rt.apply_cover_fill();
+                        if !rt.paused {
+                            if !IsWindowVisible(rt.hwnd).as_bool() {
+                                let _ = ShowWindow(rt.hwnd, SW_SHOWNOACTIVATE);
+                            }
+                            let _ = rt.engine.Play();
+                        } else {
+                            let _ = rt.engine.Pause();
+                        }
+                        rt.trim_worker_memory();
+                        let _ = SetTimer(hwnd, TIMER_WORKER_TRIM, 2000, None);
+                    }
+                }
+            });
             return LRESULT(0);
         }
+        WM_WP_CMD_PAUSE => {
+            let pause = wparam.0 != 0;
+            WORKER_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.paused = pause;
+                        if pause {
+                            let _ = rt.engine.Pause();
+                            rt.trim_worker_memory();
+                        } else {
+                            if !IsWindowVisible(rt.hwnd).as_bool() {
+                                let _ = ShowWindow(rt.hwnd, SW_SHOWNOACTIVATE);
+                            }
+                            let _ = rt.engine.Play();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_WP_CMD_AUDIO => {
+            let muted = wparam.0 != 0;
+            let volume = lparam.0 as i32;
+            WORKER_STATE.with(|slot| {
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        let _ = rt.engine.SetMuted(muted || volume <= 0);
+                        let vol = (volume as f64 / 100.0).clamp(0.0, 1.0);
+                        let _ = rt.engine.SetVolume(vol);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_WP_CMD_REPOSITION => {
+            WORKER_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let mons = enumerate_monitors();
+                        if let Some(mon) = mons.into_iter().find(|m| m.index == rt.screen_index) {
+                            rt.bounds = mon.bounds;
+                            let parent = find_desktop_parent(false);
+                            if !parent.parent.is_invalid() {
+                                let _ = SetParent(rt.hwnd, parent.parent);
+                                position_video_window(rt.hwnd, &parent, mon.bounds);
+                                rt.apply_cover_fill();
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_WP_CMD_GET_TIME => {
+            let mut ms = 0isize;
+            WORKER_STATE.with(|slot| {
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        let t = rt.engine.GetCurrentTime();
+                        if t.is_finite() && t > 0.0 {
+                            ms = (t * 1000.0).round() as isize;
+                        }
+                    }
+                }
+            });
+            return LRESULT(ms);
+        }
+        WM_WP_CMD_QUIT => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_WORKER_WATCHDOG {
+                let alive = WORKER_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|rt| {
+                            rt.host_hwnd.is_invalid() || IsWindow(rt.host_hwnd).as_bool()
+                        }))
+                        .unwrap_or(true)
+                });
+                if !alive {
+                    PostQuitMessage(0);
+                }
+                return LRESULT(0);
+            } else if wparam.0 == TIMER_WORKER_TRIM {
+                let _ = KillTimer(hwnd, TIMER_WORKER_TRIM);
+                WORKER_STATE.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow() {
+                        if let Some(rt) = guard.as_ref() {
+                            rt.trim_worker_memory();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+        }
         WM_SIZE => {
-            crate::forward_wallpaper_resize(hwnd.0 as isize);
+            WORKER_STATE.with(|slot| {
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        rt.apply_cover_fill();
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
             windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-            crate::forward_wallpaper_paint(hwnd.0 as isize);
+            WORKER_STATE.with(|slot| {
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        if rt.paused {
+                            rt.apply_cover_fill();
+                        }
+                    }
+                }
+            });
             let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             return LRESULT(0);
         }

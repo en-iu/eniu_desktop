@@ -1,7 +1,9 @@
 use crate::config::{DockConfig, DockEdge, DockMaterial, PositionMode};
 use crate::dock_menu::{show_glass_context_menu, GlassMenuEntry};
 use crate::dock_model::{DockItem, DockItemKind};
-use crate::shell::{from_wide_slice, to_wide, IconCache};
+use crate::shell::{
+    from_wide_slice, is_recycle_bin_path, recycle_bin_item_count, to_wide, IconCache,
+};
 use crate::spring::{DockSpring, MAGNIFY_OMEGA, MAGNIFY_ZETA, SLIDE_OMEGA, SLIDE_ZETA};
 use crate::surface::{
     draw_file_grid_glyph, draw_glass_panel, draw_icon_bitmap, draw_text, fill_ellipse,
@@ -56,6 +58,27 @@ const DRAG_THRESHOLD_DIP: f32 = 6.0;
 const REMOVE_DISTANCE_DIP: f32 = 42.0;
 const DRAG_SCALE: f32 = 1.14;
 const DRAG_LIFT_DIP: f32 = 10.0;
+const CLICK_DEBOUNCE_MS: u128 = 1000;
+
+fn invoke_dock_action(cb: &Rc<RefCell<dyn FnMut(DockAction)>>, action: DockAction) {
+    if let Ok(mut f) = cb.try_borrow_mut() {
+        f(action);
+    }
+}
+
+pub(crate) fn should_debounce_key(
+    last: &mut Option<(String, Instant)>,
+    key: &str,
+    now: Instant,
+) -> bool {
+    if let Some((prev_key, prev_time)) = last.as_ref() {
+        if prev_key == key && now.duration_since(*prev_time).as_millis() < CLICK_DEBOUNCE_MS {
+            return true;
+        }
+    }
+    *last = Some((key.to_string(), now));
+    false
+}
 
 #[derive(Clone, Copy)]
 struct ItemMotion {
@@ -85,6 +108,7 @@ const CMD_OPEN_FILE_GRID: u32 = 106;
 const CMD_OPEN_FILE_GRID_DIR: u32 = 107;
 const CMD_OPEN_SETTINGS: u32 = 108;
 const CMD_TOGGLE_TASKBAR: u32 = 109;
+const CMD_EMPTY_RECYCLE_BIN: u32 = 112;
 
 pub enum DockAction {
     ActivateItem(DockItem),
@@ -98,6 +122,7 @@ pub enum DockAction {
     RevealPath(String),
     CloseRunningApp(DockItem),
     HideRunningApp(String),
+    EmptyRecycleBin(String),
     OpenSettings,
     ToggleTaskbarHidden,
 }
@@ -129,10 +154,16 @@ struct DockState {
     drag_slot: usize,
     drag_pinning_running: bool,
     drag_removing: bool,
+    last_click_activation: Option<(String, Instant)>,
 
     // Cached layout metrics (logical DIPs inside window)
     dpi: f32,
     win_origin: POINT,
+    target_origin: POINT,
+    origin_x: DockSpring,
+    origin_y: DockSpring,
+    origin_initialized: bool,
+    taskbar_hidden_hint: Option<bool>,
     win_w_dip: f32,
     win_h_dip: f32,
     bar_rect_dip: D2D_RECT_F,
@@ -172,8 +203,14 @@ impl DockWindow {
             drag_slot: 0,
             drag_pinning_running: false,
             drag_removing: false,
+            last_click_activation: None,
             dpi: 96.0,
             win_origin: POINT { x: 0, y: 0 },
+            target_origin: POINT { x: 0, y: 0 },
+            origin_x: DockSpring::new(0.0),
+            origin_y: DockSpring::new(0.0),
+            origin_initialized: false,
+            taskbar_hidden_hint: None,
             win_w_dip: 100.0,
             win_h_dip: 100.0,
             bar_rect_dip: D2D_RECT_F::default(),
@@ -225,8 +262,24 @@ impl DockWindow {
         Ok(Self { hwnd, state })
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.state
+            .try_borrow()
+            .map(|st| st.animating)
+            .unwrap_or(false)
+    }
+
     pub fn set_config_and_items(&self, config: DockConfig, items: Vec<DockItem>) {
         let mut st = self.state.borrow_mut();
+        // Fast path: skip expensive Direct2D/WIC redraw & EnumWindows Z-order scan when unchanged
+        if st.config == config && st.items == items && !st.animating {
+            let prev_target = st.target_origin;
+            st.compute_layout_only();
+            if st.target_origin != prev_target {
+                st.start_anim();
+            }
+            return;
+        }
         // Capture previous visual along-positions by motion key so item reorders/inserts
         // animate smoothly via offset springs (just like Lume)!
         let mut prev_visual: HashMap<String, f32> = HashMap::new();
@@ -238,6 +291,9 @@ impl DockWindow {
             }
         }
 
+        if st.config.edge != config.edge {
+            st.origin_initialized = false;
+        }
         st.config = config;
         st.items = items;
         st.display_order = (0..st.items.len()).collect();
@@ -280,7 +336,28 @@ impl DockWindow {
 
         st.paint_current();
         st.apply_z_order();
-        if needs_anim {
+        if needs_anim
+            || (st.origin_x.value - st.target_origin.x as f32).abs() > 0.5
+            || (st.origin_y.value - st.target_origin.y as f32).abs() > 0.5
+        {
+            st.start_anim();
+        }
+    }
+
+    /// Immediately starts a silky-smooth spring glide to the new edge/work-area position
+    /// when the Windows taskbar is shown or hidden (no waiting for async rcWork lag).
+    pub fn animate_for_taskbar_hidden(&self, taskbar_hidden: Option<bool>) {
+        let mut st = self.state.borrow_mut();
+        if !st.config.enabled {
+            return;
+        }
+        st.taskbar_hidden_hint = taskbar_hidden;
+        let prev_target = st.target_origin;
+        st.compute_layout_only();
+        if st.target_origin != prev_target
+            || (st.origin_x.value - st.target_origin.x as f32).abs() > 0.5
+            || (st.origin_y.value - st.target_origin.y as f32).abs() > 0.5
+        {
             st.start_anim();
         }
     }
@@ -490,8 +567,33 @@ impl DockState {
                 };
         }
 
-        self.recompute_layout_and_paint();
-        if !still_moving && self.dragging_index.is_none() {
+        let mut origin_moved = false;
+        if self.origin_initialized {
+            // Silky critically-damped spring glide for Dock position (taskbar show/hide & bottom offset)
+            if self
+                .origin_x
+                .step(self.target_origin.x as f32, dt, 18.0, 0.96, 0.35)
+            {
+                origin_moved = true;
+            }
+            if self
+                .origin_y
+                .step(self.target_origin.y as f32, dt, 18.0, 0.96, 0.35)
+            {
+                origin_moved = true;
+            }
+            self.win_origin = POINT {
+                x: self.origin_x.value.round() as i32,
+                y: self.origin_y.value.round() as i32,
+            };
+        }
+
+        if still_moving || self.dragging_index.is_some() {
+            self.recompute_layout_and_paint();
+        } else if origin_moved {
+            // Pure position glide: move the already-rendered layered surface at 0 CPU cost!
+            let _ = self.surface.present(self.hwnd, self.win_origin);
+        } else {
             self.stop_anim();
         }
     }
@@ -578,20 +680,32 @@ impl DockState {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let bounds = if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
-            mi.rcWork
+        let (mon_rc, work_rc) = if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+            (mi.rcMonitor, mi.rcWork)
         } else {
-            RECT {
+            let r = RECT {
                 left: 0,
                 top: 0,
                 right: 1920,
                 bottom: 1080,
-            }
+            };
+            (r, r)
         };
-
         let raw_dpi = unsafe { GetDpiForWindow(self.hwnd) };
         self.dpi = if raw_dpi >= 72 { raw_dpi as f32 } else { 96.0 };
         let scale = self.dpi / 96.0;
+
+        // Predict exact bottom edge immediately when taskbar show/hide toggles so Dock glides smoothly
+        // right away instead of snapping after Windows asynchronously updates SPI_GETWORKAREA.
+        let mut bounds = work_rc;
+        if let Some(hidden) = self.taskbar_hidden_hint {
+            if hidden {
+                bounds.bottom = mon_rc.bottom;
+            } else {
+                let tray_h = query_primary_taskbar_height(scale);
+                bounds.bottom = (mon_rc.bottom - tray_h).min(work_rc.bottom);
+            }
+        }
 
         let vertical = self.config.edge.is_vertical();
         let icon_base = self.icon_dip();
@@ -810,7 +924,18 @@ impl DockState {
                 (x, y)
             }
         };
-        self.win_origin = POINT { x: wx, y: wy };
+        self.target_origin = POINT { x: wx, y: wy };
+        if !self.origin_initialized {
+            self.origin_x = DockSpring::new(wx as f32);
+            self.origin_y = DockSpring::new(wy as f32);
+            self.win_origin = self.target_origin;
+            self.origin_initialized = true;
+        } else {
+            self.win_origin = POINT {
+                x: self.origin_x.value.round() as i32,
+                y: self.origin_y.value.round() as i32,
+            };
+        }
     }
 
     fn paint(&mut self, px_w: u32, px_h: u32) {
@@ -1112,6 +1237,18 @@ fn run_dock_context_menu(
                 id: CMD_ACTIVATE,
                 label: if it.running { "切换窗口" } else { "打开" }.to_string(),
             });
+            if is_recycle_bin_path(&it.path, &it.target) {
+                if recycle_bin_item_count() > 0 {
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_EMPTY_RECYCLE_BIN,
+                        label: "清空回收站".to_string(),
+                    });
+                } else {
+                    entries.push(GlassMenuEntry::DisabledItem {
+                        label: "清空回收站".to_string(),
+                    });
+                }
+            }
             entries.push(GlassMenuEntry::Item {
                 id: CMD_REVEAL,
                 label: "在资源管理器中显示".to_string(),
@@ -1177,6 +1314,7 @@ fn run_dock_context_menu(
         CMD_UNPIN => item.map(|it| DockAction::UnpinPath(it.path)),
         CMD_CLOSE_APP => item.map(DockAction::CloseRunningApp),
         CMD_HIDE_RUNNING => item.map(|it| DockAction::HideRunningApp(it.path)),
+        CMD_EMPTY_RECYCLE_BIN => item.map(|it| DockAction::EmptyRecycleBin(it.path)),
         CMD_OPEN_FILE_GRID => Some(DockAction::ToggleFileGrid(fg_rect, edge)),
         CMD_OPEN_FILE_GRID_DIR => Some(DockAction::OpenFileGridDir),
         CMD_OPEN_SETTINGS => Some(DockAction::OpenSettings),
@@ -1184,15 +1322,36 @@ fn run_dock_context_menu(
         _ => None,
     };
     if let Some(act) = action {
-        // User selected an explicit action on the context menu -> dismiss summoned topmost state
-        if let Ok(mut st) = dock_state.try_borrow_mut() {
-            if st.summoned {
-                st.summoned = false;
-                st.apply_z_order();
+        // User selected an explicit action on the context menu -> dismiss summoned topmost state,
+        // EXCEPT when toggling File Grid so the summoned Dock stays visible beneath File Grid.
+        if cmd != CMD_OPEN_FILE_GRID {
+            if let Ok(mut st) = dock_state.try_borrow_mut() {
+                if st.summoned {
+                    st.summoned = false;
+                    st.apply_z_order();
+                }
             }
         }
-        (on_action.borrow_mut())(act);
+        invoke_dock_action(&on_action, act);
     }
+}
+
+fn query_primary_taskbar_height(scale: f32) -> i32 {
+    let cls = to_wide("Shell_TrayWnd");
+    unsafe {
+        if let Ok(hwnd) =
+            windows::Win32::UI::WindowsAndMessaging::FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+        {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                let h = r.bottom - r.top;
+                if h >= 24 && h <= 160 {
+                    return h;
+                }
+            }
+        }
+    }
+    (48.0 * scale).round() as i32
 }
 
 fn find_application_ceiling() -> Option<HWND> {
@@ -1381,12 +1540,13 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            let mut st = cloned.borrow_mut();
-            st.tracking_mouse = false;
-            st.pointer_along = None;
-            st.hover_index = None;
-            if st.dragging_index.is_none() {
-                st.start_anim();
+            if let Ok(mut st) = cloned.try_borrow_mut() {
+                st.tracking_mouse = false;
+                st.pointer_along = None;
+                st.hover_index = None;
+                if st.dragging_index.is_none() {
+                    st.start_anim();
+                }
             }
             return LRESULT(0);
         }
@@ -1394,7 +1554,9 @@ unsafe extern "system" fn wnd_proc(
             crate::dock_menu::close_active_menu();
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut st = cloned.borrow_mut();
+            let Ok(mut st) = cloned.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let inv = 96.0 / st.dpi;
             let dx = x * inv;
             let dy = y * inv;
@@ -1412,7 +1574,9 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let _ = ReleaseCapture();
-            let mut st = cloned.borrow_mut();
+            let Ok(mut st) = cloned.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let inv = 96.0 / st.dpi;
             let dx = x * inv;
             let dy = y * inv;
@@ -1445,7 +1609,7 @@ unsafe extern "system" fn wnd_proc(
                         let action = DockAction::UnpinPath(it.path);
                         let cb = Rc::clone(&st.on_action);
                         drop(st);
-                        (cb.borrow_mut())(action);
+                        invoke_dock_action(&cb, action);
                         return LRESULT(0);
                     }
                     if it.kind == DockItemKind::Pinned {
@@ -1459,14 +1623,14 @@ unsafe extern "system" fn wnd_proc(
                             if from != to {
                                 let cb = Rc::clone(&st.on_action);
                                 drop(st);
-                                (cb.borrow_mut())(DockAction::MovePinned(from, to));
+                                invoke_dock_action(&cb, DockAction::MovePinned(from, to));
                                 return LRESULT(0);
                             }
                         }
                     } else if it.kind == DockItemKind::Running && pinning_running {
                         let cb = Rc::clone(&st.on_action);
                         drop(st);
-                        (cb.borrow_mut())(DockAction::PinPathAt(it.path, final_slot));
+                        invoke_dock_action(&cb, DockAction::PinPathAt(it.path, final_slot));
                         return LRESULT(0);
                     }
                 }
@@ -1479,6 +1643,13 @@ unsafe extern "system" fn wnd_proc(
             if let Some(pi) = pressed {
                 if st.hit_test(dx, dy) == Some(pi) {
                     if let Some(item) = st.items.get(pi).cloned() {
+                        // Treat multiple clicks on the same item within 1 second as a single click
+                        // (prevents double-click duplicate launches & ShellExecuteW re-entrancy).
+                        let key = item.motion_key();
+                        if should_debounce_key(&mut st.last_click_activation, &key, Instant::now())
+                        {
+                            return LRESULT(0);
+                        }
                         let action = if item.kind == DockItemKind::FileGrid {
                             DockAction::ToggleFileGrid(st.file_grid_screen_rect(), st.config.edge)
                         } else {
@@ -1486,7 +1657,7 @@ unsafe extern "system" fn wnd_proc(
                         };
                         let cb = Rc::clone(&st.on_action);
                         drop(st);
-                        (cb.borrow_mut())(action);
+                        invoke_dock_action(&cb, action);
                     }
                 }
             }
@@ -1495,23 +1666,26 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (gfx, material, bar_rect, item, pinned_count, fg_rect, edge, cb) = {
-                let st = cloned.borrow();
+            let menu_args = cloned.try_borrow().ok().map(|st| {
                 let inv = 96.0 / st.dpi;
                 let hit = st.hit_test(x * inv, y * inv);
                 st.prepare_context_menu(hit)
-            };
-            run_dock_context_menu(
-                Rc::clone(&cloned),
-                gfx,
-                material,
-                bar_rect,
-                item,
-                pinned_count,
-                fg_rect,
-                edge,
-                cb,
-            );
+            });
+            if let Some((gfx, material, bar_rect, item, pinned_count, fg_rect, edge, cb)) =
+                menu_args
+            {
+                run_dock_context_menu(
+                    Rc::clone(&cloned),
+                    gfx,
+                    material,
+                    bar_rect,
+                    item,
+                    pinned_count,
+                    fg_rect,
+                    edge,
+                    cb,
+                );
+            }
             return LRESULT(0);
         }
         WM_DROPFILES => {
@@ -1521,23 +1695,25 @@ unsafe extern "system" fn wnd_proc(
             let paths = extract_hdrop_paths(hdrop);
             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
             if !paths.is_empty() {
-                let st = cloned.borrow();
-                let inv = 96.0 / st.dpi;
-                let dx = drop_pt.x as f32 * inv;
-                let dy = drop_pt.y as f32 * inv;
-                let hit = st.hit_test(dx, dy);
-                let dropped_on_grid = hit
-                    .and_then(|i| st.items.get(i))
-                    .map(|it| it.kind == DockItemKind::FileGrid)
-                    .unwrap_or(false);
-                let along = if st.config.edge.is_vertical() { dy } else { dx };
-                let slot = st.drop_slot_for_along(along, None);
-                let cb = Rc::clone(&st.on_action);
-                drop(st);
-                if dropped_on_grid {
-                    (cb.borrow_mut())(DockAction::DropFilesToFileGrid(paths, shift));
-                } else {
-                    (cb.borrow_mut())(DockAction::DropFilesToDock(paths, slot));
+                let drop_info = cloned.try_borrow().ok().map(|st| {
+                    let inv = 96.0 / st.dpi;
+                    let dx = drop_pt.x as f32 * inv;
+                    let dy = drop_pt.y as f32 * inv;
+                    let hit = st.hit_test(dx, dy);
+                    let dropped_on_grid = hit
+                        .and_then(|i| st.items.get(i))
+                        .map(|it| it.kind == DockItemKind::FileGrid)
+                        .unwrap_or(false);
+                    let along = if st.config.edge.is_vertical() { dy } else { dx };
+                    let slot = st.drop_slot_for_along(along, None);
+                    (dropped_on_grid, slot, Rc::clone(&st.on_action))
+                });
+                if let Some((dropped_on_grid, slot, cb)) = drop_info {
+                    if dropped_on_grid {
+                        invoke_dock_action(&cb, DockAction::DropFilesToFileGrid(paths, shift));
+                    } else {
+                        invoke_dock_action(&cb, DockAction::DropFilesToDock(paths, slot));
+                    }
                 }
             }
             return LRESULT(0);

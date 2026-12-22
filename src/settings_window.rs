@@ -1,9 +1,9 @@
 use crate::config::{
     is_modifier_vk, AppConfig, DockEdge, DockMaterial, FileImportMode, HotkeySpec, IslandStyle,
-    PositionMode, MAX_BOTTOM_OFFSET, MAX_ICON_SCALE, MAX_ICON_SPACING, MAX_ISLAND_TOP_OFFSET,
-    MIN_BOTTOM_OFFSET, MIN_ICON_SCALE, MIN_ICON_SPACING, MIN_ISLAND_TOP_OFFSET, MOD_ALT,
-    MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    PositionMode, MAX_BOTTOM_OFFSET, MAX_ICON_SCALE, MAX_ICON_SPACING, MIN_BOTTOM_OFFSET,
+    MIN_ICON_SCALE, MIN_ICON_SPACING, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
+use crate::island_window::{IDLE_H_DIP, IDLE_W_DIP};
 use crate::shell::{
     from_wide_slice, load_image_dimensions, load_wallpaper_thumbnail, open_path,
     pick_single_folder, pick_wallpaper_files, to_wide, IconBitmap,
@@ -28,17 +28,18 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_S
 use windows::Win32::Graphics::Direct2D::{
     ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
-    VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,10 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMenu, GetWindowLongPtrW, IsWindow, LoadCursorW, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HICON,
     HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, MF_BYCOMMAND, MINMAXINFO, SC_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, WM_CLOSE, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_WINDOWEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SETICON, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_WINDOWEDGE, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 const SETTINGS_CLASS: &str = "EniuSettingsWindow";
@@ -96,9 +98,6 @@ pub struct HotkeyStatus {
 
 pub enum SettingsAction {
     ConfigChanged(AppConfig),
-    ToggleTaskbarNow,
-    OpenFileGridNow,
-    SendTestIslandMessage,
     RecordingStateChanged(bool),
 }
 
@@ -108,7 +107,50 @@ enum SliderId {
     DockSpacing,
     DockOffset,
     FileGridScale,
-    IslandTopOffset,
+    IslandPosX,
+    IslandPosY,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IslandInputAxis {
+    X,
+    Y,
+}
+
+#[derive(Clone)]
+struct IslandPosInput {
+    axis: IslandInputAxis,
+    buffer: String,
+    select_all: bool,
+    original_val: i32,
+}
+
+/// Computes the exact maximum `(max_x, max_y)` in physical pixels for a monitor of size
+/// `(mon_w, mon_h)` at `dpi` so the entire Dynamic Island capsule remains inside the display.
+pub(crate) fn island_max_bounds(mon_w: i32, mon_h: i32, dpi: f32) -> (i32, i32) {
+    let scale = (dpi / 96.0).max(1.0);
+    let idle_w_px = (IDLE_W_DIP * scale).round() as i32;
+    let idle_h_px = (IDLE_H_DIP * scale).round() as i32;
+    let max_x = (mon_w.max(0) - idle_w_px).max(0);
+    let max_y = (mon_h.max(0) - idle_h_px).max(0);
+    (max_x, max_y)
+}
+
+/// Parses a user-typed Dynamic Island coordinate string and strictly clamps to `0..=max`.
+pub(crate) fn clamp_island_axis_input(raw: &str, max: i32) -> i32 {
+    let max = max.max(0);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return 0;
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    match digits.parse::<i64>() {
+        Ok(v) => v.clamp(0, max as i64) as i32,
+        Err(_) => max,
+    }
 }
 
 #[derive(Clone)]
@@ -121,6 +163,12 @@ enum HitTarget {
         min: i32,
         max: i32,
     },
+    IslandPosInput(IslandInputAxis),
+    IslandPosPad {
+        rect: D2D_RECT_F,
+        max_x: i32,
+        max_y: i32,
+    },
     Button(BtnId),
     Segment(SegAction),
     HotkeyRecord(HotkeySlot),
@@ -132,6 +180,7 @@ enum HitTarget {
     WpTargetApply(usize),
     WpTargetStop(usize),
     UnhideRunning(String),
+    UnignoreIslandApp(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,16 +195,17 @@ enum ToggleId {
     TbTransparent,
     TbHidden,
     TbHotkeyEnabled,
+    FgEnabled,
     SystemAutoStart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BtnId {
-    TbToggleNow,
+    DockOpenDir,
+    DockPickDir,
     FgOpenDir,
     FgPickDir,
-    FgOpenNow,
-    IslandTestNotice,
+    IslandCenterTop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,6 +215,7 @@ enum SegAction {
     DockEdge(DockEdge),
     DockAlign(PositionMode),
     IslandStyle(IslandStyle),
+    IslandScreen(usize),
     FgImport(FileImportMode),
 }
 
@@ -197,6 +248,7 @@ struct SettingsState {
     wp_target_menu_open: bool,
     detail_preview: Option<(String, Option<Arc<IconBitmap>>)>,
     recording_hotkey: Option<HotkeySlot>,
+    editing_island_input: Option<IslandPosInput>,
     dpi: f32,
     client_w: f32,
     client_h: f32,
@@ -204,6 +256,7 @@ struct SettingsState {
     max_scroll: f32,
     hover_idx: Option<usize>,
     dragging_slider: Option<(SliderId, D2D_RECT_F, i32, i32)>,
+    dragging_island_pad: Option<(D2D_RECT_F, i32, i32)>,
     hits: Vec<HitRect>,
     thumbs: HashMap<String, Option<Arc<IconBitmap>>>,
     metas: HashMap<String, WallpaperMeta>,
@@ -275,6 +328,7 @@ impl SettingsHost {
             wp_target_menu_open: false,
             detail_preview: None,
             recording_hotkey: None,
+            editing_island_input: None,
             dpi: 96.0,
             client_w: WIN_W_DIP,
             client_h: WIN_H_DIP,
@@ -282,6 +336,7 @@ impl SettingsHost {
             max_scroll: 0.0,
             hover_idx: None,
             dragging_slider: None,
+            dragging_island_pad: None,
             hits: Vec::new(),
             thumbs: HashMap::new(),
             metas: HashMap::new(),
@@ -478,6 +533,7 @@ impl SettingsState {
         let w = (rc.right - rc.left).max(1) as u32;
         let h = (rc.bottom - rc.top).max(1) as u32;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             dpiX: self.dpi,
             dpiY: self.dpi,
             ..Default::default()
@@ -1007,6 +1063,71 @@ impl SettingsState {
                             HotkeySlot::Dock,
                         );
 
+                        // Dock pinned apps folder card (matching File Grid storage dir card)
+                        let dock_dir_r = D2D_RECT_F {
+                            left: cx0,
+                            top: y,
+                            right: cx0 + cw,
+                            bottom: y + 52.0,
+                        };
+                        draw_card(&rt, dock_dir_r);
+                        if let Some(fmt) = &label_fmt {
+                            draw_text(
+                                &rt,
+                                "常用栏目录",
+                                fmt,
+                                D2D_RECT_F {
+                                    left: cx0 + 16.0,
+                                    top: y,
+                                    right: cx0 + 106.0,
+                                    bottom: y + 52.0,
+                                },
+                                rgba(226, 232, 240, 0.92),
+                            );
+                        }
+                        let dock_dir_str = self
+                            .config
+                            .resolved_dock_apps_dir()
+                            .to_string_lossy()
+                            .to_string();
+                        if let Some(fmt) = &card_meta_fmt {
+                            draw_text(
+                                &rt,
+                                &dock_dir_str,
+                                fmt,
+                                D2D_RECT_F {
+                                    left: cx0 + 110.0,
+                                    top: y,
+                                    right: dock_dir_r.right - 190.0,
+                                    bottom: y + 52.0,
+                                },
+                                rgba(148, 163, 184, 0.92),
+                            );
+                        }
+                        let _ = self.draw_button(
+                            &rt,
+                            btn_fmt.as_ref(),
+                            dock_dir_r.right - 182.0,
+                            y + 11.0,
+                            82.0,
+                            30.0,
+                            "打开目录",
+                            false,
+                            BtnId::DockOpenDir,
+                        );
+                        let _ = self.draw_button(
+                            &rt,
+                            btn_fmt.as_ref(),
+                            dock_dir_r.right - 92.0,
+                            y + 11.0,
+                            80.0,
+                            30.0,
+                            "更改目录",
+                            false,
+                            BtnId::DockPickDir,
+                        );
+                        y += 62.0;
+
                         // Hidden running apps card
                         let hidden_list = self.config.dock.hidden_running.clone();
                         let chip_rows = if hidden_list.is_empty() {
@@ -1104,20 +1225,6 @@ impl SettingsState {
                             self.config.island.enabled,
                             ToggleId::IslandEnabled,
                         );
-                        y = self.draw_slider_card(
-                            &rt,
-                            label_fmt.as_ref(),
-                            small_fmt.as_ref(),
-                            cx0,
-                            y,
-                            cw,
-                            "顶部间距",
-                            self.config.island.top_offset,
-                            MIN_ISLAND_TOP_OFFSET,
-                            MAX_ISLAND_TOP_OFFSET,
-                            &format!("{} px", self.config.island.top_offset),
-                            SliderId::IslandTopOffset,
-                        );
                         let st = self.config.island.style;
                         y = self.draw_segment_card(
                             &rt,
@@ -1130,20 +1237,290 @@ impl SettingsState {
                             &[
                                 ("经典纯黑", SegAction::IslandStyle(IslandStyle::Obsidian), st == IslandStyle::Obsidian),
                                 ("毛玻璃", SegAction::IslandStyle(IslandStyle::Frosted), st == IslandStyle::Frosted),
+                                ("纯透明", SegAction::IslandStyle(IslandStyle::Transparent), st == IslandStyle::Transparent),
                             ],
                         );
+
+                        if self.monitors.len() > 1 {
+                            let cur_scr = self.config.island.screen_index;
+                            let scr_opts: Vec<(String, SegAction, bool)> = self
+                                .monitors
+                                .iter()
+                                .map(|m| {
+                                    (
+                                        format!("屏幕 {}", m.index),
+                                        SegAction::IslandScreen(m.index),
+                                        cur_scr == m.index,
+                                    )
+                                })
+                                .collect();
+                            let borrowed: Vec<(&str, SegAction, bool)> = scr_opts
+                                .iter()
+                                .map(|(l, a, s)| (l.as_str(), *a, *s))
+                                .collect();
+                            y = self.draw_segment_card(
+                                &rt,
+                                label_fmt.as_ref(),
+                                small_fmt.as_ref(),
+                                cx0,
+                                y,
+                                cw,
+                                "所在屏幕",
+                                &borrowed,
+                            );
+                        }
+
+                        // Absolute position interactive 2D screen canvas + X / Y sliders
+                        let (mon_w, mon_h, max_x, max_y, eff_x, eff_y) =
+                            self.island_position_metrics();
+                        let pad_card_h = 224.0;
+                        let pad_card_r = D2D_RECT_F {
+                            left: cx0,
+                            top: y,
+                            right: cx0 + cw,
+                            bottom: y + pad_card_h,
+                        };
+                        draw_card(&rt, pad_card_r);
+                        if let Some(fmt) = &label_fmt {
+                            draw_text(
+                                &rt,
+                                "屏幕位置",
+                                fmt,
+                                D2D_RECT_F {
+                                    left: cx0 + 16.0,
+                                    top: y + 10.0,
+                                    right: cx0 + 140.0,
+                                    bottom: y + 38.0,
+                                },
+                                rgba(226, 232, 240, 0.94),
+                            );
+                        }
+                        let reset_w = 88.0;
+                        let reset_x = pad_card_r.right - 16.0 - reset_w;
+                        if let Some(fmt) = &small_fmt {
+                            let coord_txt =
+                                format!("X: {}/{} · Y: {}/{}", eff_x, max_x, eff_y, max_y);
+                            draw_text(
+                                &rt,
+                                &coord_txt,
+                                fmt,
+                                D2D_RECT_F {
+                                    left: reset_x - 210.0,
+                                    top: y + 10.0,
+                                    right: reset_x - 10.0,
+                                    bottom: y + 38.0,
+                                },
+                                rgba(147, 197, 253, 0.96),
+                            );
+                        }
                         let _ = self.draw_button(
                             &rt,
                             btn_fmt.as_ref(),
-                            cx0,
-                            y + 4.0,
-                            148.0,
-                            36.0,
-                            "发送测试消息",
-                            true,
-                            BtnId::IslandTestNotice,
+                            reset_x,
+                            y + 10.0,
+                            reset_w,
+                            28.0,
+                            "恢复居中",
+                            false,
+                            BtnId::IslandCenterTop,
                         );
-                        y += 50.0;
+
+                        // Interactive 2D screen minimap pad matching monitor aspect ratio
+                        let aspect = (mon_w as f32 / mon_h.max(1) as f32).clamp(1.2, 2.6);
+                        let pad_h = 158.0;
+                        let pad_w = (pad_h * aspect).min(cw - 36.0).max(180.0);
+                        let pad_left = cx0 + (cw - pad_w) * 0.5;
+                        let pad_top = y + 48.0;
+                        let pad_r = D2D_RECT_F {
+                            left: pad_left,
+                            top: pad_top,
+                            right: pad_left + pad_w,
+                            bottom: pad_top + pad_h,
+                        };
+                        let pad_hit_i = self.hits.len();
+                        let pad_hovered =
+                            self.hover_idx == Some(pad_hit_i) || self.dragging_island_pad.is_some();
+                        fill_rounded_rect(&rt, pad_r, 10.0, rgba(14, 18, 26, 0.96));
+                        stroke_rounded_rect(
+                            &rt,
+                            pad_r,
+                            10.0,
+                            if pad_hovered {
+                                rgba(96, 165, 250, 0.72)
+                            } else {
+                                rgba(255, 255, 255, 0.14)
+                            },
+                            1.2,
+                        );
+                        // Subtle 4x3 guide grid lines inside preview pad
+                        for gx in 1..4 {
+                            let lx = pad_r.left + pad_w * (gx as f32 / 4.0);
+                            fill_rounded_rect(
+                                &rt,
+                                D2D_RECT_F {
+                                    left: lx,
+                                    top: pad_r.top + 4.0,
+                                    right: lx + 1.0,
+                                    bottom: pad_r.bottom - 4.0,
+                                },
+                                0.0,
+                                rgba(255, 255, 255, 0.06),
+                            );
+                        }
+                        for gy in 1..3 {
+                            let ly = pad_r.top + pad_h * (gy as f32 / 3.0);
+                            fill_rounded_rect(
+                                &rt,
+                                D2D_RECT_F {
+                                    left: pad_r.left + 4.0,
+                                    top: ly,
+                                    right: pad_r.right - 4.0,
+                                    bottom: ly + 1.0,
+                                },
+                                0.0,
+                                rgba(255, 255, 255, 0.06),
+                            );
+                        }
+                        // Dynamic Island capsule indicator at current normalized (X, Y)
+                        let ind_w = 34.0;
+                        let ind_h = 12.0;
+                        let usable_w = (pad_w - ind_w - 8.0).max(1.0);
+                        let usable_h = (pad_h - ind_h - 8.0).max(1.0);
+                        let fx = (eff_x as f32 / max_x.max(1) as f32).clamp(0.0, 1.0);
+                        let fy = (eff_y as f32 / max_y.max(1) as f32).clamp(0.0, 1.0);
+                        let ix = pad_r.left + 4.0 + fx * usable_w;
+                        let iy = pad_r.top + 4.0 + fy * usable_h;
+                        let ind_r = D2D_RECT_F {
+                            left: ix,
+                            top: iy,
+                            right: ix + ind_w,
+                            bottom: iy + ind_h,
+                        };
+                        fill_rounded_rect(&rt, ind_r, 6.0, rgba(59, 130, 246, 0.96));
+                        stroke_rounded_rect(&rt, ind_r, 6.0, rgba(255, 255, 255, 0.72), 1.0);
+                        self.hits.push(HitRect {
+                            rect: pad_r,
+                            target: HitTarget::IslandPosPad {
+                                rect: pad_r,
+                                max_x,
+                                max_y,
+                            },
+                        });
+                        y += pad_card_h + 10.0;
+
+                        y = self.draw_slider_card(
+                            &rt,
+                            label_fmt.as_ref(),
+                            small_fmt.as_ref(),
+                            cx0,
+                            y,
+                            cw,
+                            "水平位置 X",
+                            eff_x,
+                            0,
+                            max_x,
+                            &format!("{} px", eff_x),
+                            SliderId::IslandPosX,
+                        );
+                        y = self.draw_slider_card(
+                            &rt,
+                            label_fmt.as_ref(),
+                            small_fmt.as_ref(),
+                            cx0,
+                            y,
+                            cw,
+                            "垂直位置 Y",
+                            eff_y,
+                            0,
+                            max_y,
+                            &format!("{} px", eff_y),
+                            SliderId::IslandPosY,
+                        );
+
+                        // Ignored apps card (matches Dock "不展示的应用" card)
+                        let ignored_list = self.config.island.ignored_apps.clone();
+                        let chip_rows = if ignored_list.is_empty() {
+                            0
+                        } else {
+                            (ignored_list.len() + 3) / 4
+                        };
+                        let card_h = if chip_rows == 0 {
+                            48.0
+                        } else {
+                            46.0 + chip_rows as f32 * 34.0
+                        };
+                        let ir_card = D2D_RECT_F {
+                            left: cx0,
+                            top: y,
+                            right: cx0 + cw,
+                            bottom: y + card_h,
+                        };
+                        draw_card(&rt, ir_card);
+                        if let Some(fmt) = &label_fmt {
+                            draw_text(
+                                &rt,
+                                "已忽略的应用",
+                                fmt,
+                                D2D_RECT_F {
+                                    left: cx0 + 16.0,
+                                    top: y + 8.0,
+                                    right: cx0 + 160.0,
+                                    bottom: y + 40.0,
+                                },
+                                rgba(226, 232, 240, 0.94),
+                            );
+                        }
+                        if ignored_list.is_empty() {
+                            if let Some(fmt) = &small_fmt {
+                                draw_text(
+                                    &rt,
+                                    "无",
+                                    fmt,
+                                    D2D_RECT_F {
+                                        left: ir_card.right - 56.0,
+                                        top: y + 8.0,
+                                        right: ir_card.right - 16.0,
+                                        bottom: y + 40.0,
+                                    },
+                                    rgba(148, 163, 184, 0.72),
+                                );
+                            }
+                        } else {
+                            let cols = 4usize;
+                            let gap = 8.0;
+                            let chip_w = (cw - 32.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+                            for (idx, exe) in ignored_list.iter().enumerate() {
+                                let col = idx % cols;
+                                let row = idx / cols;
+                                let cr = D2D_RECT_F {
+                                    left: cx0 + 16.0 + col as f32 * (chip_w + gap),
+                                    top: y + 42.0 + row as f32 * 34.0,
+                                    right: cx0 + 16.0 + col as f32 * (chip_w + gap) + chip_w,
+                                    bottom: y + 42.0 + row as f32 * 34.0 + 26.0,
+                                };
+                                let hit_i = self.hits.len();
+                                let hovered = self.hover_idx == Some(hit_i);
+                                fill_rounded_rect(
+                                    &rt,
+                                    cr,
+                                    7.0,
+                                    if hovered {
+                                        rgba(239, 68, 68, 0.28)
+                                    } else {
+                                        rgba(255, 255, 255, 0.08)
+                                    },
+                                );
+                                if let Some(fmt) = &small_fmt {
+                                    let label = format!("{}  ×", exe.trim_end_matches(".exe"));
+                                    draw_text(&rt, &label, fmt, cr, rgba(241, 245, 249, 0.92));
+                                }
+                                self.hits.push(HitRect {
+                                    rect: cr,
+                                    target: HitTarget::UnignoreIslandApp(exe.clone()),
+                                });
+                            }
+                        }
+                        y += card_h + 10.0;
                     }
 
                     SettingsTab::Taskbar => {
@@ -1192,21 +1569,19 @@ impl SettingsState {
                             ToggleId::TbHotkeyEnabled,
                             HotkeySlot::Taskbar,
                         );
-                        let _ = self.draw_button(
-                            &rt,
-                            btn_fmt.as_ref(),
-                            cx0,
-                            y + 4.0,
-                            148.0,
-                            36.0,
-                            "立即切换显隐",
-                            true,
-                            BtnId::TbToggleNow,
-                        );
-                        y += 50.0;
                     }
 
                     SettingsTab::FileGrid => {
+                        y = self.draw_toggle_card(
+                            &rt,
+                            label_fmt.as_ref(),
+                            cx0,
+                            y,
+                            cw,
+                            "启用文件格",
+                            self.config.file_grid.enabled,
+                            ToggleId::FgEnabled,
+                        );
                         y = self.draw_slider_card(
                             &rt,
                             label_fmt.as_ref(),
@@ -1299,19 +1674,6 @@ impl SettingsState {
                             BtnId::FgPickDir,
                         );
                         y += 64.0;
-
-                        let _ = self.draw_button(
-                            &rt,
-                            btn_fmt.as_ref(),
-                            cx0,
-                            y,
-                            148.0,
-                            36.0,
-                            "立即打开文件格",
-                            true,
-                            BtnId::FgOpenNow,
-                        );
-                        y += 46.0;
                     }
 
                     SettingsTab::System => {
@@ -1899,12 +2261,18 @@ impl SettingsState {
                 rgba(226, 232, 240, 0.94),
             );
         }
+        let is_island_input = matches!(id, SliderId::IslandPosX | SliderId::IslandPosY);
+        let track_w = if is_island_input {
+            (w - 246.0).max(80.0)
+        } else {
+            (w - 222.0).max(80.0)
+        };
         self.draw_inline_slider(
             rt,
             val_fmt,
             x + 140.0,
             y + 13.0,
-            w - 222.0,
+            track_w,
             val,
             min,
             max,
@@ -1958,17 +2326,6 @@ impl SettingsState {
         fill_ellipse(rt, fill_x, y + 12.0, 8.5, 8.5, rgba(59, 130, 246, 0.35));
         fill_ellipse(rt, fill_x, y + 12.0, 6.5, 6.5, rgba(255, 255, 255, 0.98));
 
-        if let Some(f) = val_fmt {
-            let pill = D2D_RECT_F {
-                left: x + w + 14.0,
-                top: y + 1.0,
-                right: x + w + 68.0,
-                bottom: y + 23.0,
-            };
-            fill_rounded_rect(rt, pill, 6.0, rgba(255, 255, 255, 0.07));
-            draw_text(rt, val_text, f, pill, rgba(226, 232, 240, 0.92));
-        }
-
         self.hits.push(HitRect {
             rect: hit_r,
             target: HitTarget::Slider {
@@ -1978,6 +2335,90 @@ impl SettingsState {
                 max,
             },
         });
+
+        let input_axis = match id {
+            SliderId::IslandPosX => Some(IslandInputAxis::X),
+            SliderId::IslandPosY => Some(IslandInputAxis::Y),
+            _ => None,
+        };
+
+        if let Some(axis) = input_axis {
+            let pill = D2D_RECT_F {
+                left: x + w + 14.0,
+                top: y - 1.0,
+                right: x + w + 92.0,
+                bottom: y + 25.0,
+            };
+            let hit_idx = self.hits.len();
+            let hovered = self.hover_idx == Some(hit_idx);
+            let active_edit = self
+                .editing_island_input
+                .as_ref()
+                .filter(|ed| ed.axis == axis);
+            let is_editing = active_edit.is_some();
+
+            fill_rounded_rect(
+                rt,
+                pill,
+                7.0,
+                if is_editing {
+                    rgba(11, 16, 26, 0.98)
+                } else if hovered {
+                    rgba(22, 30, 44, 0.95)
+                } else {
+                    rgba(15, 23, 42, 0.86)
+                },
+            );
+            stroke_rounded_rect(
+                rt,
+                pill,
+                7.0,
+                if is_editing {
+                    rgba(59, 130, 246, 0.96)
+                } else if hovered {
+                    rgba(96, 165, 250, 0.58)
+                } else {
+                    rgba(255, 255, 255, 0.16)
+                },
+                if is_editing { 1.4 } else { 1.0 },
+            );
+
+            if let Some(ed) = active_edit {
+                if ed.select_all && !ed.buffer.is_empty() {
+                    let sel_r = D2D_RECT_F {
+                        left: pill.left + 8.0,
+                        top: pill.top + 4.0,
+                        right: pill.right - 8.0,
+                        bottom: pill.bottom - 4.0,
+                    };
+                    fill_rounded_rect(rt, sel_r, 4.0, rgba(59, 130, 246, 0.34));
+                }
+                if let Some(f) = val_fmt {
+                    let display = if ed.select_all {
+                        ed.buffer.clone()
+                    } else {
+                        format!("{}|", ed.buffer)
+                    };
+                    draw_text(rt, &display, f, pill, rgba(248, 250, 252, 0.98));
+                }
+            } else if let Some(f) = val_fmt {
+                draw_text(rt, val_text, f, pill, rgba(226, 232, 240, 0.95));
+            }
+
+            self.hits.push(HitRect {
+                rect: pill,
+                target: HitTarget::IslandPosInput(axis),
+            });
+        } else if let Some(f) = val_fmt {
+            let pill = D2D_RECT_F {
+                left: x + w + 14.0,
+                top: y + 1.0,
+                right: x + w + 68.0,
+                bottom: y + 23.0,
+            };
+            fill_rounded_rect(rt, pill, 6.0, rgba(255, 255, 255, 0.07));
+            draw_text(rt, val_text, f, pill, rgba(226, 232, 240, 0.92));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2261,6 +2702,147 @@ impl SettingsState {
         None
     }
 
+    fn island_position_metrics(&self) -> (i32, i32, i32, i32, i32, i32) {
+        let mon = self
+            .monitors
+            .iter()
+            .find(|m| m.index == self.config.island.screen_index)
+            .or_else(|| self.monitors.first());
+        let (mon_w, mon_h, target_dpi) = if let Some(m) = mon {
+            let center = windows::Win32::Foundation::POINT {
+                x: (m.bounds.left + m.bounds.right) / 2,
+                y: (m.bounds.top + m.bounds.bottom) / 2,
+            };
+            let hmon = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+            let mut dx = 0u32;
+            let mut dy = 0u32;
+            let dpi = if unsafe {
+                GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok()
+            } && dx >= 72
+            {
+                dx as f32
+            } else {
+                self.dpi
+            };
+            (
+                (m.bounds.right - m.bounds.left).max(640),
+                (m.bounds.bottom - m.bounds.top).max(480),
+                dpi,
+            )
+        } else {
+            (1920, 1080, self.dpi)
+        };
+        let scale = (target_dpi / 96.0).max(1.0);
+        let (max_x, max_y) = island_max_bounds(mon_w, mon_h, target_dpi);
+        let (eff_x, eff_y) = if self.config.island.custom_position {
+            (
+                self.config.island.pos_x.clamp(0, max_x),
+                self.config.island.pos_y.clamp(0, max_y),
+            )
+        } else {
+            (
+                (max_x / 2).max(0),
+                ((self.config.island.top_offset as f32 * scale).round() as i32).clamp(0, max_y),
+            )
+        };
+        (mon_w, mon_h, max_x, max_y, eff_x, eff_y)
+    }
+
+    fn apply_island_axis_value(&mut self, axis: IslandInputAxis, raw_val: i32) -> Option<AppConfig> {
+        let (_, _, max_x, max_y, eff_x, eff_y) = self.island_position_metrics();
+        let (val, changed) = match axis {
+            IslandInputAxis::X => {
+                let v = raw_val.clamp(0, max_x);
+                let c = !self.config.island.custom_position || eff_x != v;
+                if !self.config.island.custom_position {
+                    self.config.island.pos_y = eff_y;
+                }
+                self.config.island.custom_position = true;
+                self.config.island.pos_x = v;
+                (v, c)
+            }
+            IslandInputAxis::Y => {
+                let v = raw_val.clamp(0, max_y);
+                let c = !self.config.island.custom_position || eff_y != v;
+                if !self.config.island.custom_position {
+                    self.config.island.pos_x = eff_x;
+                }
+                self.config.island.custom_position = true;
+                self.config.island.pos_y = v;
+                (v, c)
+            }
+        };
+        let _ = val;
+        if changed {
+            self.config.sanitize();
+            Some(self.config.clone())
+        } else {
+            None
+        }
+    }
+
+    fn begin_island_input(&mut self, axis: IslandInputAxis) {
+        let (_, _, _, _, eff_x, eff_y) = self.island_position_metrics();
+        let cur = match axis {
+            IslandInputAxis::X => eff_x,
+            IslandInputAxis::Y => eff_y,
+        };
+        self.editing_island_input = Some(IslandPosInput {
+            axis,
+            buffer: cur.to_string(),
+            select_all: true,
+            original_val: cur,
+        });
+    }
+
+    fn commit_island_input(&mut self) -> Option<AppConfig> {
+        let ed = self.editing_island_input.take()?;
+        let (_, _, max_x, max_y, _, _) = self.island_position_metrics();
+        let max = match ed.axis {
+            IslandInputAxis::X => max_x,
+            IslandInputAxis::Y => max_y,
+        };
+        let clamped = clamp_island_axis_input(&ed.buffer, max);
+        self.apply_island_axis_value(ed.axis, clamped)
+    }
+
+    fn cancel_island_input(&mut self) -> Option<AppConfig> {
+        let ed = self.editing_island_input.take()?;
+        self.apply_island_axis_value(ed.axis, ed.original_val)
+    }
+
+    fn update_island_pad_at(
+        &mut self,
+        rect: D2D_RECT_F,
+        max_x: i32,
+        max_y: i32,
+        dip_x: f32,
+        dip_y: f32,
+    ) -> Option<AppConfig> {
+        let ind_w = 34.0;
+        let ind_h = 12.0;
+        let left = rect.left + 4.0 + ind_w * 0.5;
+        let right = (rect.right - 4.0 - ind_w * 0.5).max(left + 1.0);
+        let top = rect.top + 4.0 + ind_h * 0.5;
+        let bottom = (rect.bottom - 4.0 - ind_h * 0.5).max(top + 1.0);
+        let fx = ((dip_x - left) / (right - left)).clamp(0.0, 1.0);
+        let fy = ((dip_y - top) / (bottom - top)).clamp(0.0, 1.0);
+        let nx = (fx * max_x as f32).round() as i32;
+        let ny = (fy * max_y as f32).round() as i32;
+        if !self.config.island.custom_position
+            || self.config.island.pos_x != nx
+            || self.config.island.pos_y != ny
+        {
+            self.config.island.custom_position = true;
+            self.config.island.pos_x = nx;
+            self.config.island.pos_y = ny;
+            self.config.sanitize();
+            Some(self.config.clone())
+        } else {
+            None
+        }
+    }
+
     fn update_slider_at(
         &mut self,
         id: SliderId,
@@ -2292,9 +2874,24 @@ impl SettingsState {
                 self.config.file_grid.icon_scale = val;
                 c
             }
-            SliderId::IslandTopOffset => {
-                let c = self.config.island.top_offset != val;
-                self.config.island.top_offset = val;
+            SliderId::IslandPosX => {
+                let (_, _, _, _, eff_x, eff_y) = self.island_position_metrics();
+                let c = !self.config.island.custom_position || eff_x != val;
+                if !self.config.island.custom_position {
+                    self.config.island.pos_y = eff_y;
+                }
+                self.config.island.custom_position = true;
+                self.config.island.pos_x = val;
+                c
+            }
+            SliderId::IslandPosY => {
+                let (_, _, _, _, eff_x, eff_y) = self.island_position_metrics();
+                let c = !self.config.island.custom_position || eff_y != val;
+                if !self.config.island.custom_position {
+                    self.config.island.pos_x = eff_x;
+                }
+                self.config.island.custom_position = true;
+                self.config.island.pos_y = val;
                 c
             }
         };
@@ -2404,12 +3001,8 @@ unsafe extern "system" fn wnd_proc(
             st.detail_preview = None;
             st.rt = None;
         }
-        let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(
-            windows::Win32::System::Threading::GetCurrentProcess(),
-            usize::MAX,
-            usize::MAX,
-            windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-        );
+        drop(state_rc);
+        crate::request_memory_trim(1200);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
@@ -2473,13 +3066,157 @@ unsafe extern "system" fn wnd_proc(
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
+        WM_KILLFOCUS => {
+            let committed = cloned.try_borrow_mut().ok().and_then(|mut st| {
+                let cfg = st.commit_island_input()?;
+                Some((cfg, Rc::clone(&st.on_action)))
+            });
+            if let Some((cfg, cb)) = committed {
+                let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut f) = cb.try_borrow_mut() {
+                    f(SettingsAction::ConfigChanged(cfg));
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CHAR => {
+            let ch = char::from_u32(wparam.0 as u32);
+            let outcome = {
+                let Ok(mut st) = cloned.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                if st.editing_island_input.is_some() {
+                    if let Some(c) = ch {
+                        if c.is_ascii_digit() {
+                            let (_, _, max_x, max_y, _, _) = st.island_position_metrics();
+                            let (axis, max) = {
+                                let ed = st.editing_island_input.as_ref().unwrap();
+                                (
+                                    ed.axis,
+                                    match ed.axis {
+                                        IslandInputAxis::X => max_x,
+                                        IslandInputAxis::Y => max_y,
+                                    },
+                                )
+                            };
+                            if let Some(ed) = st.editing_island_input.as_mut() {
+                                if ed.select_all {
+                                    ed.buffer.clear();
+                                    ed.select_all = false;
+                                }
+                                if ed.buffer == "0" {
+                                    ed.buffer.clear();
+                                }
+                                if ed.buffer.len() < 5 {
+                                    ed.buffer.push(c);
+                                }
+                                let clamped = clamp_island_axis_input(&ed.buffer, max);
+                                ed.buffer = clamped.to_string();
+                                let cfg = st.apply_island_axis_value(axis, clamped);
+                                Some((cfg, Rc::clone(&st.on_action)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some((None, Rc::clone(&st.on_action)))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((cfg_opt, cb)) = outcome {
+                let _ = InvalidateRect(hwnd, None, false);
+                if let Some(cfg) = cfg_opt {
+                    if let Ok(mut f) = cb.try_borrow_mut() {
+                        f(SettingsAction::ConfigChanged(cfg));
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u32;
             let outcome = {
                 let Ok(mut st) = cloned.try_borrow_mut() else {
                     return LRESULT(0);
                 };
-                if let Some(slot) = st.recording_hotkey {
+                if st.editing_island_input.is_some() {
+                    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    if vk == VK_RETURN.0 as u32 {
+                        let cfg = st.commit_island_input();
+                        Some((cfg, None, Rc::clone(&st.on_action)))
+                    } else if vk == VK_ESCAPE.0 as u32 {
+                        let cfg = st.cancel_island_input();
+                        Some((cfg, None, Rc::clone(&st.on_action)))
+                    } else if vk == VK_TAB.0 as u32 {
+                        let next_axis = match st.editing_island_input.as_ref().unwrap().axis {
+                            IslandInputAxis::X => IslandInputAxis::Y,
+                            IslandInputAxis::Y => IslandInputAxis::X,
+                        };
+                        let cfg = st.commit_island_input();
+                        st.begin_island_input(next_axis);
+                        Some((cfg, None, Rc::clone(&st.on_action)))
+                    } else if vk == VK_BACK.0 as u32 {
+                        let (_, _, max_x, max_y, _, _) = st.island_position_metrics();
+                        let (axis, max, new_val_opt) = {
+                            let ed = st.editing_island_input.as_mut().unwrap();
+                            if ed.select_all {
+                                ed.buffer.clear();
+                                ed.select_all = false;
+                            } else {
+                                ed.buffer.pop();
+                            }
+                            let max = match ed.axis {
+                                IslandInputAxis::X => max_x,
+                                IslandInputAxis::Y => max_y,
+                            };
+                            let nv = if ed.buffer.is_empty() {
+                                None
+                            } else {
+                                Some(clamp_island_axis_input(&ed.buffer, max))
+                            };
+                            (ed.axis, max, nv)
+                        };
+                        let _ = max;
+                        let cfg = new_val_opt.and_then(|v| st.apply_island_axis_value(axis, v));
+                        Some((cfg, None, Rc::clone(&st.on_action)))
+                    } else if vk == VK_DELETE.0 as u32 {
+                        if let Some(ed) = st.editing_island_input.as_mut() {
+                            ed.buffer.clear();
+                            ed.select_all = false;
+                        }
+                        Some((None, None, Rc::clone(&st.on_action)))
+                    } else if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                        let (_, _, max_x, max_y, _, _) = st.island_position_metrics();
+                        let step = if shift { 10 } else { 1 };
+                        let delta = if vk == VK_UP.0 as u32 { step } else { -step };
+                        let (axis, clamped) = {
+                            let ed = st.editing_island_input.as_mut().unwrap();
+                            let max = match ed.axis {
+                                IslandInputAxis::X => max_x,
+                                IslandInputAxis::Y => max_y,
+                            };
+                            let cur = clamp_island_axis_input(&ed.buffer, max);
+                            let next = (cur + delta).clamp(0, max);
+                            ed.buffer = next.to_string();
+                            ed.select_all = false;
+                            (ed.axis, next)
+                        };
+                        let cfg = st.apply_island_axis_value(axis, clamped);
+                        Some((cfg, None, Rc::clone(&st.on_action)))
+                    } else if ctrl && vk == b'A' as u32 {
+                        if let Some(ed) = st.editing_island_input.as_mut() {
+                            ed.select_all = true;
+                        }
+                        Some((None, None, Rc::clone(&st.on_action)))
+                    } else {
+                        None
+                    }
+                } else if let Some(slot) = st.recording_hotkey {
                     if vk == VK_ESCAPE.0 as u32 {
                         let rec = st.set_recording(None);
                         Some((None, rec, Rc::clone(&st.on_action)))
@@ -2575,6 +3312,11 @@ unsafe extern "system" fn wnd_proc(
                     let cb = Rc::clone(&st.on_action);
                     let _ = InvalidateRect(hwnd, None, false);
                     cfg.map(|c| (c, cb))
+                } else if let Some((rect, max_x, max_y)) = st.dragging_island_pad {
+                    let cfg = st.update_island_pad_at(rect, max_x, max_y, dx, dy);
+                    let cb = Rc::clone(&st.on_action);
+                    let _ = InvalidateRect(hwnd, None, false);
+                    cfg.map(|c| (c, cb))
                 } else {
                     let next_hover = st.hit_test(dx, dy);
                     if next_hover != st.hover_idx {
@@ -2602,15 +3344,26 @@ unsafe extern "system" fn wnd_proc(
                 let target = st
                     .hit_test(dx, dy)
                     .and_then(|i| st.hits.get(i).map(|h| h.target.clone()));
-                if let Some(HitTarget::Slider { id, rect, min, max }) = target {
-                    st.dragging_slider = Some((id, rect, min, max));
-                    SetCapture(hwnd);
-                    let cfg = st.update_slider_at(id, rect, min, max, dx);
-                    let cb = Rc::clone(&st.on_action);
-                    let _ = InvalidateRect(hwnd, None, false);
-                    cfg.map(|c| (c, cb))
-                } else {
-                    None
+                match target {
+                    Some(HitTarget::Slider { id, rect, min, max }) => {
+                        let _ = st.commit_island_input();
+                        st.dragging_slider = Some((id, rect, min, max));
+                        SetCapture(hwnd);
+                        let cfg = st.update_slider_at(id, rect, min, max, dx);
+                        let cb = Rc::clone(&st.on_action);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        cfg.map(|c| (c, cb))
+                    }
+                    Some(HitTarget::IslandPosPad { rect, max_x, max_y }) => {
+                        let _ = st.commit_island_input();
+                        st.dragging_island_pad = Some((rect, max_x, max_y));
+                        SetCapture(hwnd);
+                        let cfg = st.update_island_pad_at(rect, max_x, max_y, dx, dy);
+                        let cb = Rc::clone(&st.on_action);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        cfg.map(|c| (c, cb))
+                    }
+                    _ => None,
                 }
             };
             if let Some((cfg, cb)) = action_pair {
@@ -2621,13 +3374,13 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let was_slider = {
+            let was_drag = {
                 let Ok(mut st) = cloned.try_borrow_mut() else {
                     return LRESULT(0);
                 };
-                st.dragging_slider.take().is_some()
+                st.dragging_slider.take().is_some() || st.dragging_island_pad.take().is_some()
             };
-            if was_slider {
+            if was_drag {
                 let _ = ReleaseCapture();
                 return LRESULT(0);
             }
@@ -2644,18 +3397,22 @@ unsafe extern "system" fn wnd_proc(
             };
 
             let (target_opt, cb) = target_and_cb;
-            // Clicking outside cancels active hotkey recording or target screen menu
+            // Clicking outside cancels active hotkey recording, commits active numeric input, or closes target menu
             let Some(target) = target_opt else {
-                let rec_changed = {
+                let (rec_changed, cfg_committed) = {
                     let Ok(mut st) = cloned.try_borrow_mut() else {
                         return LRESULT(0);
                     };
                     st.wp_target_menu_open = false;
-                    st.set_recording(None)
+                    let cfg = st.commit_island_input();
+                    (st.set_recording(None), cfg)
                 };
                 let _ = InvalidateRect(hwnd, None, false);
                 if let Some(active) = rec_changed {
                     (cb.borrow_mut())(SettingsAction::RecordingStateChanged(active));
+                }
+                if let Some(cfg) = cfg_committed {
+                    (cb.borrow_mut())(SettingsAction::ConfigChanged(cfg));
                 }
                 return LRESULT(0);
             };
@@ -2668,6 +3425,17 @@ unsafe extern "system" fn wnd_proc(
                     .and_then(|mut st| st.set_recording(None));
                 if let Some(active) = rec_changed {
                     (cb.borrow_mut())(SettingsAction::RecordingStateChanged(active));
+                }
+            }
+            // If user clicked anything other than an island position input box, commit active numeric input first
+            if !matches!(target, HitTarget::IslandPosInput(_)) {
+                let cfg_committed = cloned
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut st| st.commit_island_input());
+                if let Some(cfg) = cfg_committed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    (cb.borrow_mut())(SettingsAction::ConfigChanged(cfg));
                 }
             }
 
@@ -2738,6 +3506,9 @@ unsafe extern "system" fn wnd_proc(
                                 st.config.taskbar.hotkey_enabled =
                                     !st.config.taskbar.hotkey_enabled
                             }
+                            ToggleId::FgEnabled => {
+                                st.config.file_grid.enabled = !st.config.file_grid.enabled
+                            }
                             ToggleId::SystemAutoStart => {
                                 st.config.system.auto_start = !st.config.system.auto_start
                             }
@@ -2772,6 +3543,13 @@ unsafe extern "system" fn wnd_proc(
                             }
                             SegAction::IslandStyle(s) => {
                                 st.config.island.style = s;
+                                Some(st.config.clone())
+                            }
+                            SegAction::IslandScreen(idx) => {
+                                st.config.island.screen_index = idx;
+                                let (_, _, max_x, max_y, _, _) = st.island_position_metrics();
+                                st.config.island.pos_x = st.config.island.pos_x.clamp(0, max_x);
+                                st.config.island.pos_y = st.config.island.pos_y.clamp(0, max_y);
                                 Some(st.config.clone())
                             }
                             SegAction::FgImport(mode) => {
@@ -2922,8 +3700,38 @@ unsafe extern "system" fn wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                     (cb.borrow_mut())(SettingsAction::ConfigChanged(next_cfg));
                 }
+                HitTarget::UnignoreIslandApp(exe) => {
+                    let next_cfg = {
+                        let Ok(mut st) = cloned.try_borrow_mut() else {
+                            return LRESULT(0);
+                        };
+                        st.config.island.remove_ignored_app(&exe);
+                        st.config.clone()
+                    };
+                    let _ = InvalidateRect(hwnd, None, false);
+                    (cb.borrow_mut())(SettingsAction::ConfigChanged(next_cfg));
+                }
                 HitTarget::Button(btn) => match btn {
-                    BtnId::TbToggleNow => (cb.borrow_mut())(SettingsAction::ToggleTaskbarNow),
+                    BtnId::DockOpenDir => {
+                        let dir = cloned.borrow().config.resolved_dock_apps_dir();
+                        let _ = fs::create_dir_all(&dir);
+                        if let Some(s) = dir.to_str() {
+                            open_path(s);
+                        }
+                    }
+                    BtnId::DockPickDir => {
+                        if let Some(chosen) = pick_single_folder(hwnd, "选择 Dock 常用栏目录") {
+                            let next_cfg = {
+                                let Ok(mut st) = cloned.try_borrow_mut() else {
+                                    return LRESULT(0);
+                                };
+                                st.config.dock.storage_dir = Some(chosen);
+                                st.config.clone()
+                            };
+                            let _ = InvalidateRect(hwnd, None, false);
+                            (cb.borrow_mut())(SettingsAction::ConfigChanged(next_cfg));
+                        }
+                    }
                     BtnId::FgOpenDir => {
                         let dir = cloned.borrow().config.resolved_file_grid_dir();
                         let _ = fs::create_dir_all(&dir);
@@ -2944,12 +3752,46 @@ unsafe extern "system" fn wnd_proc(
                             (cb.borrow_mut())(SettingsAction::ConfigChanged(next_cfg));
                         }
                     }
-                    BtnId::FgOpenNow => (cb.borrow_mut())(SettingsAction::OpenFileGridNow),
-                    BtnId::IslandTestNotice => {
-                        (cb.borrow_mut())(SettingsAction::SendTestIslandMessage)
+                    BtnId::IslandCenterTop => {
+                        let next_cfg = {
+                            let Ok(mut st) = cloned.try_borrow_mut() else {
+                                return LRESULT(0);
+                            };
+                            st.config.island.custom_position = false;
+                            st.config.island.top_offset = crate::config::DEFAULT_ISLAND_TOP_OFFSET;
+                            st.config.clone()
+                        };
+                        let _ = InvalidateRect(hwnd, None, false);
+                        (cb.borrow_mut())(SettingsAction::ConfigChanged(next_cfg));
                     }
                 },
-                HitTarget::Slider { .. } => {}
+                HitTarget::IslandPosInput(axis) => {
+                    let committed = {
+                        let Ok(mut st) = cloned.try_borrow_mut() else {
+                            return LRESULT(0);
+                        };
+                        let same = st
+                            .editing_island_input
+                            .as_ref()
+                            .map(|ed| ed.axis == axis)
+                            .unwrap_or(false);
+                        if same {
+                            if let Some(ed) = st.editing_island_input.as_mut() {
+                                ed.select_all = false;
+                            }
+                            None
+                        } else {
+                            let prev = st.commit_island_input();
+                            st.begin_island_input(axis);
+                            prev
+                        }
+                    };
+                    let _ = InvalidateRect(hwnd, None, false);
+                    if let Some(cfg) = committed {
+                        (cb.borrow_mut())(SettingsAction::ConfigChanged(cfg));
+                    }
+                }
+                HitTarget::Slider { .. } | HitTarget::IslandPosPad { .. } => {}
             }
             return LRESULT(0);
         }

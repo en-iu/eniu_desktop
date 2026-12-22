@@ -1,23 +1,27 @@
 use crate::config::DockMaterial;
 use crate::shell::{to_wide, IconBitmap};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT, SIZE};
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -25,17 +29,12 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ,
 };
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
-    WICBitmapCacheOnDemand, WICBitmapLockRead, WICRect,
-};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 pub struct GraphicsEngine {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,
-    pub wic: IWICImagingFactory,
+    text_formats: RefCell<HashMap<(u16, i32, bool, bool), IDWriteTextFormat>>,
 }
 
 impl GraphicsEngine {
@@ -43,30 +42,32 @@ impl GraphicsEngine {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let wic: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Self { d2d, dwrite, wic })
+            Ok(Self {
+                d2d,
+                dwrite,
+                text_formats: RefCell::new(HashMap::new()),
+            })
         }
     }
 
-    pub fn text_format(
+    fn get_or_create_text_format(
         &self,
         size_dip: f32,
-        bold: bool,
+        weight: DWRITE_FONT_WEIGHT,
         center: bool,
         wrap: bool,
     ) -> windows::core::Result<IDWriteTextFormat> {
+        let key = ((size_dip * 10.0).round() as u16, weight.0, center, wrap);
+        if let Some(cached) = self.text_formats.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
         let family = to_wide("Microsoft YaHei UI");
         let locale = to_wide("zh-CN");
         unsafe {
             let fmt = self.dwrite.CreateTextFormat(
                 PCWSTR(family.as_ptr()),
                 None,
-                if bold {
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD
-                } else {
-                    DWRITE_FONT_WEIGHT_NORMAL
-                },
+                weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size_dip,
@@ -94,49 +95,44 @@ impl GraphicsEngine {
                 delimiterCount: 0,
             };
             let _ = fmt.SetTrimming(&trimming, ellipsis.as_ref());
+            let mut map = self.text_formats.borrow_mut();
+            if map.len() > 64 {
+                map.clear();
+            }
+            map.insert(key, fmt.clone());
             Ok(fmt)
         }
+    }
+
+    pub fn text_format(
+        &self,
+        size_dip: f32,
+        bold: bool,
+        center: bool,
+        wrap: bool,
+    ) -> windows::core::Result<IDWriteTextFormat> {
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        self.get_or_create_text_format(size_dip, weight, center, wrap)
     }
 
     pub fn text_format_medium(&self, size_dip: f32, center: bool) -> windows::core::Result<IDWriteTextFormat> {
-        let family = to_wide("Microsoft YaHei UI");
-        let locale = to_wide("zh-CN");
-        unsafe {
-            let fmt = self.dwrite.CreateTextFormat(
-                PCWSTR(family.as_ptr()),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size_dip,
-                PCWSTR(locale.as_ptr()),
-            )?;
-            let _ = fmt.SetTextAlignment(if center {
-                DWRITE_TEXT_ALIGNMENT_CENTER
-            } else {
-                DWRITE_TEXT_ALIGNMENT_LEADING
-            });
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&fmt).ok();
-            let trimming = DWRITE_TRIMMING {
-                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                delimiter: 0,
-                delimiterCount: 0,
-            };
-            let _ = fmt.SetTrimming(&trimming, ellipsis.as_ref());
-            Ok(fmt)
-        }
+        self.get_or_create_text_format(size_dip, DWRITE_FONT_WEIGHT_MEDIUM, center, false)
     }
 }
 
-/// Reusable offscreen WIC + Direct2D + GDI DIBSection surface for zero-flicker
-/// per-pixel alpha Win32 layered windows (`UpdateLayeredWindow`).
+/// Reusable single-buffered Direct2D DC + GDI DIBSection surface for zero-flicker,
+/// zero-copy per-pixel alpha Win32 layered windows (`UpdateLayeredWindow`).
+/// Draws directly into the GDI DIBSection via `ID2D1DCRenderTarget::BindDC` — cutting
+/// backing pixel memory in half and eliminating per-frame WIC lock & memcpy overhead.
 pub struct LayeredSurface {
     width: u32,
     height: u32,
     dpi: f32,
-    wic_bitmap: Option<IWICBitmap>,
+    dc_target: Option<ID2D1DCRenderTarget>,
     render_target: Option<ID2D1RenderTarget>,
     hdc: HDC,
     hbmp: HBITMAP,
@@ -150,7 +146,7 @@ impl LayeredSurface {
             width: 0,
             height: 0,
             dpi: 96.0,
-            wic_bitmap: None,
+            dc_target: None,
             render_target: None,
             hdc: HDC::default(),
             hbmp: HBITMAP::default(),
@@ -161,7 +157,7 @@ impl LayeredSurface {
 
     pub fn release(&mut self) {
         self.render_target = None;
-        self.wic_bitmap = None;
+        self.dc_target = None;
         unsafe {
             if !self.hdc.is_invalid() {
                 if !self.old_obj.is_invalid() {
@@ -201,13 +197,8 @@ impl LayeredSurface {
         self.release();
 
         unsafe {
-            let wic_bmp = gfx.wic.CreateBitmap(
-                width,
-                height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapCacheOnDemand,
-            )?;
-
+            // Keep UI layered surfaces purely software D2D so the main eniu.exe process NEVER
+            // initializes D3D11 or loads the ~80 MB GPU shader compiler DLL just for Dock/Island!
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -218,7 +209,8 @@ impl LayeredSurface {
                 dpiY: dpi,
                 ..Default::default()
             };
-            let rt = gfx.d2d.CreateWicBitmapRenderTarget(&wic_bmp, &props)?;
+            let dc_rt = gfx.d2d.CreateDCRenderTarget(&props)?;
+            let rt: ID2D1RenderTarget = dc_rt.cast()?;
 
             let hdc = CreateCompatibleDC(None);
             let bmi = BITMAPINFO {
@@ -237,10 +229,23 @@ impl LayeredSurface {
             let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let old_obj = SelectObject(hdc, hbmp);
 
+            let bind_rc = RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            if let Err(err) = dc_rt.BindDC(hdc, &bind_rc) {
+                SelectObject(hdc, old_obj);
+                let _ = DeleteDC(hdc);
+                let _ = DeleteObject(hbmp);
+                return Err(err);
+            }
+
             self.width = width;
             self.height = height;
             self.dpi = dpi;
-            self.wic_bitmap = Some(wic_bmp);
+            self.dc_target = Some(dc_rt);
             self.render_target = Some(rt);
             self.hdc = hdc;
             self.hbmp = hbmp;
@@ -251,35 +256,10 @@ impl LayeredSurface {
     }
 
     pub fn present(&self, hwnd: HWND, screen_pos: POINT) -> bool {
-        let (Some(wic_bmp), false) = (&self.wic_bitmap, self.dib_bits.is_null()) else {
+        if self.hdc.is_invalid() || self.dib_bits.is_null() {
             return false;
-        };
+        }
         unsafe {
-            let rect = WICRect {
-                X: 0,
-                Y: 0,
-                Width: self.width as i32,
-                Height: self.height as i32,
-            };
-            let Ok(lock) = wic_bmp.Lock(&rect, WICBitmapLockRead.0 as u32) else {
-                return false;
-            };
-            let stride = lock.GetStride().unwrap_or(self.width * 4);
-            let mut buf_size = 0u32;
-            let mut src_ptr: *mut u8 = std::ptr::null_mut();
-            if lock.GetDataPointer(&mut buf_size, &mut src_ptr).is_ok() && !src_ptr.is_null() {
-                let row_bytes = (self.width as usize) * 4;
-                let src_stride = stride as usize;
-                for y in 0..(self.height as usize) {
-                    std::ptr::copy_nonoverlapping(
-                        src_ptr.add(y * src_stride),
-                        self.dib_bits.add(y * row_bytes),
-                        row_bytes,
-                    );
-                }
-            }
-            drop(lock);
-
             let size = SIZE {
                 cx: self.width as i32,
                 cy: self.height as i32,
@@ -303,6 +283,22 @@ impl LayeredSurface {
                 ULW_ALPHA,
             )
             .is_ok()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn debug_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if self.dib_bits.is_null() || x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y * self.width + x) * 4) as usize;
+        unsafe {
+            Some([
+                *self.dib_bits.add(idx),
+                *self.dib_bits.add(idx + 1),
+                *self.dib_bits.add(idx + 2),
+                *self.dib_bits.add(idx + 3),
+            ])
         }
     }
 }

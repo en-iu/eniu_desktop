@@ -98,8 +98,9 @@ fn folder_key(key: &str) -> &str {
 
 /// Matches a launcher executable against a running UI process in a dedicated
 /// subfolder of its install directory (e.g. Electron / Squirrel apps like
-/// Discord, VS Code, QQ, WeChat). Shared system folders (`C:\Windows`, drive roots)
-/// are excluded to avoid false positives.
+/// Discord, VS Code, QQ, WeChat, Docker Desktop, or `D:\App\App.exe`).
+/// Shared OS/user root folders (`C:\Windows`, `C:\Program Files`, `C:\Users\<me>`,
+/// drive roots) are excluded to avoid false positives.
 pub fn is_install_subfolder(target_key: &str, running_key: &str) -> bool {
     let folder = folder_key(target_key);
     if folder.is_empty() || running_key.len() <= folder.len() + 1 {
@@ -115,14 +116,22 @@ pub fn is_install_subfolder(target_key: &str, running_key: &str) -> bool {
         return false;
     }
     let slash_count = folder.bytes().filter(|&b| b == b'\\').count();
-    if slash_count < 2 {
+    if slash_count == 0 {
         return false;
     }
     let mut parts = folder.split('\\');
     let _drive = parts.next();
     let top = parts.next().unwrap_or("");
-    top != "windows" && top != "program files" && top != "program files (x86)"
-        || slash_count >= 3
+    if top == "windows" {
+        return false;
+    }
+    if top == "program files" || top == "program files (x86)" || top == "programdata" {
+        return slash_count >= 2;
+    }
+    if top == "users" {
+        return slash_count >= 3;
+    }
+    true
 }
 
 /// Also handles launcher/runtime exe living in the same dedicated app directory
@@ -173,19 +182,72 @@ pub fn add_hidden_running(hidden_running: &mut Vec<String>, executable: &str) ->
     true
 }
 
+fn is_helper_process_key(key: &str) -> bool {
+    let fname = key.rsplit('\\').next().unwrap_or("");
+    let stem = fname.strip_suffix(".exe").unwrap_or(fname);
+    if stem.is_empty() {
+        return true;
+    }
+    let helper_tokens = [
+        "crashpad",
+        "updater",
+        "update",
+        "helper",
+        "webview",
+        "broker",
+        "service",
+        "daemon",
+        "renderer",
+        "gpu-process",
+        "utility",
+        "elevation",
+        "installer",
+        "uninst",
+        "setup",
+        "conhost",
+        "dllhost",
+        "sihost",
+        "taskhost",
+        "msedgewebview",
+    ];
+    helper_tokens.iter().any(|tok| stem.contains(tok))
+}
+
 /// Builds the full Dock item list:
 ///   [Left: Pinned Shortcuts]  |  [Right: Non-duplicate Running Apps]  |  [File Grid]
 ///
 /// Key requirement:
-/// If an open application matches ANY pinned shortcut on the Left (by exact target path
-/// or install subfolder launcher match), it shows the white running dot under that Left
-/// icon (plus unread badge if any) and is STRICTLY EXCLUDED from the Right running overview.
+/// If an open application matches ANY pinned shortcut on the Left (by exact target path,
+/// install subfolder launcher match, or live background process), it shows the white running
+/// dot under that Left icon and is STRICTLY EXCLUDED from the Right running overview.
+#[cfg(test)]
 pub fn build_dock_items(
     pinned: &[String],
     resolved_targets: &[String],
     running: &[RunningApp],
     show_running: bool,
     hidden_running: &[String],
+    show_file_grid: bool,
+) -> Vec<DockItem> {
+    build_dock_items_with_processes(
+        pinned,
+        resolved_targets,
+        running,
+        &[],
+        show_running,
+        hidden_running,
+        show_file_grid,
+    )
+}
+
+pub fn build_dock_items_with_processes(
+    pinned: &[String],
+    resolved_targets: &[String],
+    running: &[RunningApp],
+    live_processes: &[String],
+    show_running: bool,
+    hidden_running: &[String],
+    show_file_grid: bool,
 ) -> Vec<DockItem> {
     let mut items = Vec::with_capacity(pinned.len() + running.len() + 3);
     let mut claimed_running_keys: HashSet<String> = HashSet::new();
@@ -264,6 +326,66 @@ pub fn build_dock_items(
         }
     }
 
+    // 2.5 Universal background-process fallback for Left pinned apps:
+    // Any pinned application whose executable (or non-helper subfolder executable) is currently
+    // running in the user session gets the white running indicator even if it destroys its
+    // window on close-to-tray or runs without any standard tray/main window.
+    if !live_processes.is_empty() {
+        let proc_keys: Vec<(String, &str)> = live_processes
+            .iter()
+            .filter_map(|p| {
+                let k = path_key(p);
+                if k.is_empty() {
+                    None
+                } else {
+                    Some((k, p.as_str()))
+                }
+            })
+            .collect();
+        for item in &mut items {
+            if item.kind != DockItemKind::Pinned || item.running {
+                continue;
+            }
+            let target_key = path_key(if item.target.is_empty() {
+                &item.path
+            } else {
+                &item.target
+            });
+            if target_key.is_empty() || !target_key.ends_with(".exe") {
+                continue;
+            }
+            let matched_proc = proc_keys
+                .iter()
+                .find(|(pk, _)| pk == &target_key)
+                .or_else(|| {
+                    proc_keys.iter().find(|(pk, _)| {
+                        !is_helper_process_key(pk) && is_install_subfolder(&target_key, pk)
+                    })
+                });
+            if let Some((pk, raw_proc)) = matched_proc {
+                claimed_running_keys.insert(pk.clone());
+                item.running = true;
+                item.running_program = (*raw_proc).to_string();
+                item.is_background = true;
+            }
+        }
+    }
+
+    // Collect target keys of all running Left pinned apps so child subprocesses in their
+    // install subfolders (e.g. embedded webviews / frontends) are never duplicated on Right.
+    let running_pinned_targets: Vec<String> = items
+        .iter()
+        .filter(|it| it.kind == DockItemKind::Pinned && it.running)
+        .map(|it| {
+            path_key(if it.target.is_empty() {
+                &it.path
+            } else {
+                &it.target
+            })
+        })
+        .filter(|k| !k.is_empty())
+        .collect();
+
     // 3. Right section: Running apps overview, STRICTLY excluding anything claimed by Left
     //    or explicitly hidden by the user in `hidden_running`.
     if show_running {
@@ -273,6 +395,9 @@ pub fn build_dock_items(
             let rk = path_key(&app.executable);
             if rk.is_empty()
                 || claimed_running_keys.contains(&rk)
+                || running_pinned_targets
+                    .iter()
+                    .any(|tk| is_install_subfolder(tk, &rk))
                 || is_hidden_running(&app.executable, hidden_running)
                 || !seen_right.insert(rk)
             {
@@ -317,12 +442,27 @@ pub fn build_dock_items(
         }
     }
 
-    // 4. Right-end File Grid ("文件格") replacing Lume Control Center
-    if !items.is_empty() {
+    // 4. Right-end File Grid ("文件格") replacing Lume Control Center (when enabled)
+    if show_file_grid {
+        if !items.is_empty() {
+            items.push(DockItem {
+                kind: DockItemKind::Separator,
+                path: String::new(),
+                name: "grid-sep".to_string(),
+                running: false,
+                pinned_index: None,
+                target: String::new(),
+                running_program: String::new(),
+                front_window: 0,
+                windows: Vec::new(),
+                is_background: false,
+                unread_count: 0,
+            });
+        }
         items.push(DockItem {
-            kind: DockItemKind::Separator,
+            kind: DockItemKind::FileGrid,
             path: String::new(),
-            name: "grid-sep".to_string(),
+            name: "文件格".to_string(),
             running: false,
             pinned_index: None,
             target: String::new(),
@@ -333,19 +473,6 @@ pub fn build_dock_items(
             unread_count: 0,
         });
     }
-    items.push(DockItem {
-        kind: DockItemKind::FileGrid,
-        path: String::new(),
-        name: "文件格".to_string(),
-        running: false,
-        pinned_index: None,
-        target: String::new(),
-        running_program: String::new(),
-        front_window: 0,
-        windows: Vec::new(),
-        is_background: false,
-        unread_count: 0,
-    });
 
     items
 }
@@ -366,27 +493,7 @@ pub fn pin_path(pinned: &mut Vec<String>, raw_path: &str, max_pinned: usize) -> 
     true
 }
 
-pub fn pin_path_at(
-    pinned: &mut Vec<String>,
-    raw_path: &str,
-    slot: usize,
-    max_pinned: usize,
-) -> bool {
-    let Some(norm) = normalize_local_path(raw_path) else {
-        return false;
-    };
-    let key = path_key(&norm);
-    if let Some(existing) = pinned.iter().position(|p| path_key(p) == key) {
-        return move_pinned(pinned, existing, slot.min(pinned.len().saturating_sub(1)));
-    }
-    if pinned.len() >= max_pinned {
-        return false;
-    }
-    let idx = slot.min(pinned.len());
-    pinned.insert(idx, norm);
-    true
-}
-
+#[cfg(test)]
 pub fn unpin_path(pinned: &mut Vec<String>, raw_path: &str) -> bool {
     let key = path_key(raw_path);
     let before = pinned.len();
@@ -446,7 +553,7 @@ mod tests {
         ];
 
         let hidden = vec!["clash-verge.exe".to_string()];
-        let items = build_dock_items(&pinned, &targets, &running, true, &hidden);
+        let items = build_dock_items(&pinned, &targets, &running, true, &hidden, true);
         // Left: Edge (running=true, unread=5), QQ (running=false)
         assert_eq!(items[0].kind, DockItemKind::Pinned);
         assert!(items[0].running);
@@ -479,7 +586,7 @@ mod tests {
             unread_count: 3,
         }];
 
-        let items = build_dock_items(&pinned, &targets, &running, true, &[]);
+        let items = build_dock_items(&pinned, &targets, &running, true, &[], true);
         assert_eq!(items[0].kind, DockItemKind::Pinned);
         assert!(items[0].running);
         assert_eq!(items[0].front_window, 303);
@@ -499,5 +606,76 @@ mod tests {
         assert_eq!(pinned[0], r"C:\c.exe");
         assert!(unpin_path(&mut pinned, r"C:\b.exe"));
         assert_eq!(pinned.len(), 2);
+    }
+
+    #[test]
+    fn detects_universal_background_process_for_any_pinned_app() {
+        let pinned = vec![
+            r"C:\DockApps\FutureApp.lnk".to_string(),
+            r"C:\DockApps\SplitLauncherApp.lnk".to_string(),
+            r"C:\DockApps\IdleApp.lnk".to_string(),
+        ];
+        let targets = vec![
+            r"C:\Users\Me\AppData\Local\Programs\FutureApp\FutureApp.exe".to_string(),
+            r"C:\Users\Me\AppData\Local\Programs\SplitApp\SplitApp.exe".to_string(),
+            r"C:\Program Files\IdleApp\IdleApp.exe".to_string(),
+        ];
+        // No visible or hidden windows at all, only background processes!
+        let live_processes = vec![
+            r"C:\Users\Me\AppData\Local\Programs\FutureApp\FutureApp.exe".to_string(),
+            r"C:\Users\Me\AppData\Local\Programs\SplitApp\frontend\SplitApp.exe".to_string(),
+            // Helper subprocess under IdleApp must NOT falsely mark IdleApp as running
+            r"C:\Program Files\IdleApp\bin\crashpad_handler.exe".to_string(),
+        ];
+
+        let items = build_dock_items_with_processes(
+            &pinned,
+            &targets,
+            &[],
+            &live_processes,
+            true,
+            &[],
+            false,
+        );
+        assert_eq!(items.len(), 3);
+        assert!(items[0].running);
+        assert!(items[0].is_background);
+        assert_eq!(items[0].front_window, 0);
+        assert!(items[1].running);
+        assert!(items[1].is_background);
+        assert_eq!(
+            path_key(&items[1].running_program),
+            r"c:\users\me\appdata\local\programs\splitapp\frontend\splitapp.exe"
+        );
+        assert!(!items[2].running);
+    }
+
+    #[test]
+    fn deduplicates_child_running_app_under_pinned_parent() {
+        let pinned = vec![r"C:\DockApps\Suite.lnk".to_string()];
+        let targets = vec![r"D:\Suite\Suite.exe".to_string()];
+        let running = vec![
+            RunningApp {
+                executable: r"D:\Suite\Suite.exe".to_string(),
+                name: "Suite".to_string(),
+                front_window: 500,
+                windows: vec![500],
+                is_background: true,
+                unread_count: 0,
+            },
+            RunningApp {
+                executable: r"D:\Suite\5.0\web\SuiteWeb.exe".to_string(),
+                name: "SuiteWeb".to_string(),
+                front_window: 0,
+                windows: vec![],
+                is_background: true,
+                unread_count: 0,
+            },
+        ];
+
+        let items = build_dock_items(&pinned, &targets, &running, true, &[], false);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, DockItemKind::Pinned);
+        assert!(items[0].running);
     }
 }

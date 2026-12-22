@@ -1,38 +1,122 @@
 use crate::config::{
     DockEdge, DockMaterial, FileGridConfig, FileImportMode, MAX_ICON_SCALE, MIN_ICON_SCALE,
 };
+use crate::dock_menu::{show_glass_context_menu_at_cursor, GlassMenuEntry};
 use crate::shell::{
-    from_wide_slice, open_path, pick_paths, recycle_path, reveal_in_explorer, to_wide, IconCache,
+    from_wide_slice, open_path, pick_paths, prompt_rename_dialog, recycle_path, reveal_in_explorer,
+    to_wide, IconCache,
 };
 use crate::surface::{
     draw_glass_panel, draw_icon_bitmap, draw_text, fill_rounded_rect, rgba, stroke_rounded_rect,
     GraphicsEngine, LayeredSurface,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, IsWindowVisible, LoadCursorW, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WM_ACTIVATE, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HWND_TOPMOST, IDC_ARROW,
+    MSLLHOOKSTRUCT, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WH_MOUSE_LL, WM_APP,
+    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const FILE_GRID_CLASS: &str = "EniuFileGridWindow";
+const WM_FG_OUTSIDE_CLICK: u32 = WM_APP + 0x531;
+
+thread_local! {
+    static FG_MOUSE_HOOK: RefCell<Option<HHOOK>> = const { RefCell::new(None) };
+    static FG_HOOK_HWND: RefCell<HWND> = RefCell::new(HWND::default());
+    static FG_HOOK_ANCHOR: RefCell<RECT> = RefCell::new(RECT::default());
+    static FG_HOOK_OPENED: RefCell<Option<Instant>> = const { RefCell::new(None) };
+    static FG_HOOK_MODAL: RefCell<bool> = const { RefCell::new(false) };
+}
+
+fn set_fg_hook_modal(busy: bool) {
+    FG_HOOK_MODAL.with(|c| *c.borrow_mut() = busy);
+}
+
+fn install_fg_outside_hook(hwnd: HWND, anchor: RECT) {
+    uninstall_fg_outside_hook();
+    FG_HOOK_HWND.with(|c| *c.borrow_mut() = hwnd);
+    FG_HOOK_ANCHOR.with(|c| *c.borrow_mut() = anchor);
+    FG_HOOK_OPENED.with(|c| *c.borrow_mut() = Some(Instant::now()));
+    FG_HOOK_MODAL.with(|c| *c.borrow_mut() = false);
+    if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(fg_mouse_hook_proc), None, 0) } {
+        FG_MOUSE_HOOK.with(|c| *c.borrow_mut() = Some(h));
+    }
+}
+
+fn uninstall_fg_outside_hook() {
+    FG_MOUSE_HOOK.with(|c| {
+        if let Some(h) = c.borrow_mut().take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+    });
+    FG_HOOK_HWND.with(|c| *c.borrow_mut() = HWND::default());
+    FG_HOOK_OPENED.with(|c| *c.borrow_mut() = None);
+    FG_HOOK_MODAL.with(|c| *c.borrow_mut() = false);
+}
+
+unsafe extern "system" fn fg_mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            let modal = FG_HOOK_MODAL.with(|c| *c.borrow());
+            let ready = FG_HOOK_OPENED.with(|c| {
+                c.borrow()
+                    .map(|t| t.elapsed().as_millis() >= 120)
+                    .unwrap_or(false)
+            });
+            let fg_hwnd = FG_HOOK_HWND.with(|c| *c.borrow());
+            if !modal && ready && !fg_hwnd.is_invalid() && IsWindowVisible(fg_hwnd).as_bool() {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let pt = info.pt;
+                let mut wr = RECT::default();
+                if GetWindowRect(fg_hwnd, &mut wr).is_ok() {
+                    let inside_grid = pt.x >= wr.left
+                        && pt.x <= wr.right
+                        && pt.y >= wr.top
+                        && pt.y <= wr.bottom;
+                    let ar = FG_HOOK_ANCHOR.with(|c| *c.borrow());
+                    let inside_toggle = pt.x >= ar.left
+                        && pt.x <= ar.right
+                        && pt.y >= ar.top
+                        && pt.y <= ar.bottom;
+                    if !inside_grid && !inside_toggle {
+                        let _ = PostMessageW(fg_hwnd, WM_FG_OUTSIDE_CLICK, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
 
 const PANEL_WIDTH_DIP: f32 = 468.0;
 const PANEL_HEIGHT_DIP: f32 = 408.0;
@@ -42,6 +126,7 @@ const PAD_DIP: f32 = 14.0;
 const CORNER_RADIUS_DIP: f32 = 20.0;
 
 const CMD_ITEM_OPEN: u32 = 1001;
+const CMD_ITEM_RENAME: u32 = 1004;
 const CMD_ITEM_REVEAL: u32 = 1002;
 const CMD_ITEM_DELETE: u32 = 1003;
 const CMD_BG_ADD_FILES: u32 = 2001;
@@ -49,6 +134,14 @@ const CMD_BG_ADD_FOLDERS: u32 = 2002;
 const CMD_BG_NEW_FOLDER: u32 = 2003;
 const CMD_BG_OPEN_DIR: u32 = 2004;
 const CMD_BG_REFRESH: u32 = 2005;
+const CMD_BG_RESET_ORDER: u32 = 2006;
+const DRAG_THRESHOLD_DIP: f32 = 6.0;
+
+fn invoke_fg_event(cb: &Rc<RefCell<dyn FnMut(FileGridEvent)>>, ev: FileGridEvent) {
+    if let Ok(mut f) = cb.try_borrow_mut() {
+        f(ev);
+    }
+}
 
 #[derive(Clone)]
 struct GridEntry {
@@ -66,6 +159,7 @@ enum HeaderBtn {
     AddFolders,
     NewFolder,
     OpenDir,
+    Close,
 }
 
 struct HeaderHit {
@@ -76,6 +170,8 @@ struct HeaderHit {
 
 pub enum FileGridEvent {
     IconScaleChanged(i32),
+    OrderChanged(BTreeMap<String, Vec<String>>),
+    Closed,
 }
 
 pub struct FileGridWindow {
@@ -92,6 +188,11 @@ struct FileGridState {
     entries: Vec<GridEntry>,
     hover_item: Option<usize>,
     hover_btn: Option<HeaderBtn>,
+    pressed_item: Option<usize>,
+    press_pos_dip: (f32, f32),
+    dragging_item: Option<usize>,
+    drag_pos_dip: (f32, f32),
+    drag_target_slot: Option<usize>,
     scroll_y: f32,
     max_scroll: f32,
     dpi: f32,
@@ -122,6 +223,11 @@ impl FileGridWindow {
             entries: Vec::new(),
             hover_item: None,
             hover_btn: None,
+            pressed_item: None,
+            press_pos_dip: (0.0, 0.0),
+            dragging_item: None,
+            drag_pos_dip: (0.0, 0.0),
+            drag_target_slot: None,
             scroll_y: 0.0,
             max_scroll: 0.0,
             dpi: 96.0,
@@ -260,6 +366,9 @@ impl FileGridWindow {
         x = x.clamp(work.left + margin, (work.right - px_w - margin).max(work.left));
         y = y.clamp(work.top + margin, (work.bottom - px_h - margin).max(work.top));
         st.origin = POINT { x, y };
+        // Guard the entire reload/paint/show/focus transition so synchronous messages
+        // during open can never interfere with state.
+        st.modal_busy = true;
         st.hover_item = None;
         st.hover_btn = None;
         st.reload_entries();
@@ -267,33 +376,36 @@ impl FileGridWindow {
 
         let hwnd = st.hwnd;
         drop(st);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-            let _ = SetForegroundWindow(hwnd);
+        activate_file_grid_foreground(hwnd);
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.modal_busy = false;
         }
+        install_fg_outside_hook(hwnd, anchor);
     }
 
     pub fn hide(&self) {
+        uninstall_fg_outside_hook();
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.modal_busy = true;
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        let mut st = self.state.borrow_mut();
-        st.hover_item = None;
-        st.hover_btn = None;
-        st.surface.release();
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.hover_item = None;
+            st.hover_btn = None;
+            st.pressed_item = None;
+            st.dragging_item = None;
+            st.drag_target_slot = None;
+            st.modal_busy = false;
+            st.surface.release();
+        }
     }
 }
 
 impl Drop for FileGridWindow {
     fn drop(&mut self) {
+        uninstall_fg_outside_hook();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -301,6 +413,14 @@ impl Drop for FileGridWindow {
 }
 
 impl FileGridState {
+    fn current_dir_key(&self) -> String {
+        self.current_dir
+            .strip_prefix(&self.root_dir)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
     fn reload_entries(&mut self) {
         self.entries.clear();
         let _ = fs::create_dir_all(&self.current_dir);
@@ -316,12 +436,52 @@ impl FileGridState {
             let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
             self.entries.push(GridEntry { path, name, is_dir });
         }
-        self.entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let dir_key = self.current_dir_key();
+        if let Some(custom) = self.config.custom_order.get(&dir_key) {
+            self.entries.sort_by(|a, b| {
+                let pa = custom
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&a.name));
+                let pb = custom
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&b.name));
+                match (pa, pb) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => b
+                        .is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                }
+            });
+        } else {
+            self.entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
         self.update_scroll_bounds();
+    }
+
+    fn save_current_order(&mut self) -> (BTreeMap<String, Vec<String>>, Rc<RefCell<dyn FnMut(FileGridEvent)>>) {
+        let dir_key = self.current_dir_key();
+        let names: Vec<String> = self.entries.iter().map(|e| e.name.clone()).collect();
+        self.config.custom_order.insert(dir_key, names);
+        (self.config.custom_order.clone(), Rc::clone(&self.on_event))
+    }
+
+    fn drop_slot_for_point(&self, dip_x: f32, dip_y: f32) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let content_top = HEADER_HEIGHT_DIP + 4.0;
+        let (_icon, cw, ch, cols, _) = self.grid_metrics();
+        let col = (((dip_x - PAD_DIP) / cw).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let row = (((dip_y - content_top + self.scroll_y) / ch).floor() as isize).max(0) as usize;
+        let idx = (row * cols + col).min(self.entries.len().saturating_sub(1));
+        Some(idx)
     }
 
     fn grid_metrics(&self) -> (f32, f32, f32, usize, f32) {
@@ -361,13 +521,14 @@ impl FileGridState {
                 label: "←",
             });
         }
-        // Right-aligned toolbar buttons
+        // Right-aligned toolbar buttons (including manual Close "×" button)
         let mut rx = PANEL_WIDTH_DIP - PAD_DIP;
         let specs: &[(HeaderBtn, f32, &str)] = &[
-            (HeaderBtn::OpenDir, 44.0, "目录"),
-            (HeaderBtn::NewFolder, 44.0, "新建"),
-            (HeaderBtn::AddFolders, 48.0, "+夹"),
-            (HeaderBtn::AddFiles, 52.0, "+文件"),
+            (HeaderBtn::Close, 26.0, "×"),
+            (HeaderBtn::OpenDir, 42.0, "目录"),
+            (HeaderBtn::NewFolder, 42.0, "新建"),
+            (HeaderBtn::AddFolders, 44.0, "+夹"),
+            (HeaderBtn::AddFiles, 50.0, "+文件"),
             (HeaderBtn::ScaleUp, 24.0, "+"),
             (HeaderBtn::ScaleDown, 24.0, "-"),
         ];
@@ -489,7 +650,7 @@ impl FileGridState {
                     D2D_RECT_F {
                         left: title_x,
                         top: 8.0,
-                        right: 172.0,
+                        right: 150.0,
                         bottom: 40.0,
                     },
                     rgba(255, 255, 255, 0.95),
@@ -580,11 +741,18 @@ impl FileGridState {
                         right: x + cw - 3.0,
                         bottom: y + ch - 3.0,
                     };
-                    if self.hover_item == Some(i) {
+                    let is_drag_src = self.dragging_item == Some(i);
+                    let is_drag_dst =
+                        self.dragging_item.is_some() && self.drag_target_slot == Some(i) && !is_drag_src;
+                    if is_drag_dst {
+                        fill_rounded_rect(&rt, cell, 11.0, rgba(59, 130, 246, 0.24));
+                        stroke_rounded_rect(&rt, cell, 11.0, rgba(96, 165, 250, 0.90), 1.6);
+                    } else if self.hover_item == Some(i) && self.dragging_item.is_none() {
                         fill_rounded_rect(&rt, cell, 11.0, rgba(255, 255, 255, 0.16));
                         stroke_rounded_rect(&rt, cell, 11.0, rgba(255, 255, 255, 0.25), 0.8);
                     }
 
+                    let alpha = if is_drag_src { 0.35 } else { 1.0 };
                     let ix = x + (cw - icon_size) * 0.5;
                     let iy = y + 8.0;
                     let icon_rect = D2D_RECT_F {
@@ -594,9 +762,9 @@ impl FileGridState {
                         bottom: iy + icon_size,
                     };
                     if let Some(bmp) = entry.path.to_str().and_then(|s| icon_cache.get(s)) {
-                        draw_icon_bitmap(&rt, &bmp, icon_rect, 1.0);
+                        draw_icon_bitmap(&rt, &bmp, icon_rect, alpha);
                     } else {
-                        fill_rounded_rect(&rt, icon_rect, 10.0, rgba(255, 255, 255, 0.18));
+                        fill_rounded_rect(&rt, icon_rect, 10.0, rgba(255, 255, 255, 0.18 * alpha));
                     }
 
                     if let Some(fmt) = &label_fmt {
@@ -610,8 +778,32 @@ impl FileGridState {
                                 right: x + cw - 4.0,
                                 bottom: y + ch - 4.0,
                             },
-                            rgba(255, 255, 255, 0.92),
+                            rgba(255, 255, 255, 0.92 * alpha),
                         );
+                    }
+                }
+
+                // Floating preview of the item being dragged to reorder
+                if let Some(di) = self.dragging_item {
+                    if let Some(entry) = self.entries.get(di) {
+                        let (dx, dy) = self.drag_pos_dip;
+                        let pr = D2D_RECT_F {
+                            left: dx - icon_size * 0.55,
+                            top: dy - icon_size * 0.55,
+                            right: dx + icon_size * 0.55,
+                            bottom: dy + icon_size * 0.55,
+                        };
+                        fill_rounded_rect(&rt, pr, 12.0, rgba(30, 41, 59, 0.72));
+                        stroke_rounded_rect(&rt, pr, 12.0, rgba(96, 165, 250, 0.85), 1.2);
+                        let ir = D2D_RECT_F {
+                            left: dx - icon_size * 0.46,
+                            top: dy - icon_size * 0.46,
+                            right: dx + icon_size * 0.46,
+                            bottom: dy + icon_size * 0.46,
+                        };
+                        if let Some(bmp) = entry.path.to_str().and_then(|s| icon_cache.get(s)) {
+                            draw_icon_bitmap(&rt, &bmp, ir, 0.96);
+                        }
                     }
                 }
             }
@@ -751,13 +943,29 @@ impl FileGridState {
                 }
                 None
             }
-            HeaderBtn::AddFiles | HeaderBtn::AddFolders => None,
+            HeaderBtn::Close | HeaderBtn::AddFiles | HeaderBtn::AddFolders => None,
         }
     }
 
-    fn activate_entry(&mut self, idx: usize) {
+    fn hide_self(&mut self) -> Rc<RefCell<dyn FnMut(FileGridEvent)>> {
+        uninstall_fg_outside_hook();
+        self.modal_busy = true;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.hover_item = None;
+        self.hover_btn = None;
+        self.pressed_item = None;
+        self.dragging_item = None;
+        self.drag_target_slot = None;
+        self.modal_busy = false;
+        self.surface.release();
+        Rc::clone(&self.on_event)
+    }
+
+    fn activate_entry(&mut self, idx: usize) -> Option<Rc<RefCell<dyn FnMut(FileGridEvent)>>> {
         let Some(entry) = self.entries.get(idx).cloned() else {
-            return;
+            return None;
         };
         if entry.is_dir {
             self.current_dir = entry.path;
@@ -765,16 +973,48 @@ impl FileGridState {
             self.hover_item = None;
             self.reload_entries();
             self.paint();
+            None
         } else if let Some(s) = entry.path.to_str() {
             open_path(s);
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
+            Some(self.hide_self())
+        } else {
+            None
+        }
+    }
+}
+
+fn activate_file_grid_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let our_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = fg_tid != 0
+            && fg_tid != our_tid
+            && AttachThreadInput(our_tid, fg_tid, true).as_bool();
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(our_tid, fg_tid, false);
         }
     }
 }
 
 fn pick_and_import(state: &Rc<RefCell<FileGridState>>, folders: bool) {
+    set_fg_hook_modal(true);
     let hwnd = {
         let mut st = state.borrow_mut();
         st.modal_busy = true;
@@ -788,86 +1028,148 @@ fn pick_and_import(state: &Rc<RefCell<FileGridState>>, folders: bool) {
     let chosen = pick_paths(hwnd, folders, title);
     {
         let mut st = state.borrow_mut();
-        st.modal_busy = false;
         if !chosen.is_empty() {
             st.import_paths_internal(&chosen, false);
             st.reload_entries();
         }
         st.paint();
     }
-    unsafe {
-        let _ = SetForegroundWindow(hwnd);
+    activate_file_grid_foreground(hwnd);
+    if let Ok(mut st) = state.try_borrow_mut() {
+        st.modal_busy = false;
     }
+    FG_HOOK_OPENED.with(|c| *c.borrow_mut() = Some(Instant::now()));
+    set_fg_hook_modal(false);
 }
 
 fn run_file_grid_context_menu(state: &Rc<RefCell<FileGridState>>, item: Option<usize>) {
-    let (hwnd, is_dir) = {
+    set_fg_hook_modal(true);
+    let (hwnd, is_dir, gfx, material) = {
         let mut st = state.borrow_mut();
         st.modal_busy = true;
         let is_dir = item
             .and_then(|i| st.entries.get(i))
             .map(|e| e.is_dir)
             .unwrap_or(false);
-        (st.hwnd, is_dir)
+        (st.hwnd, is_dir, Rc::clone(&st.gfx), st.material)
     };
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
+
+    let entries = if item.is_some() {
+        vec![
+            GlassMenuEntry::Item {
+                id: CMD_ITEM_OPEN,
+                label: if is_dir { "进入文件夹" } else { "打开" }.to_string(),
+            },
+            GlassMenuEntry::Item {
+                id: CMD_ITEM_RENAME,
+                label: "重命名".to_string(),
+            },
+            GlassMenuEntry::Item {
+                id: CMD_ITEM_REVEAL,
+                label: "在资源管理器中显示".to_string(),
+            },
+            GlassMenuEntry::Separator,
+            GlassMenuEntry::Item {
+                id: CMD_ITEM_DELETE,
+                label: "移至回收站".to_string(),
+            },
+        ]
+    } else {
+        vec![
+            GlassMenuEntry::Item {
+                id: CMD_BG_ADD_FILES,
+                label: "导入文件...".to_string(),
+            },
+            GlassMenuEntry::Item {
+                id: CMD_BG_ADD_FOLDERS,
+                label: "导入文件夹...".to_string(),
+            },
+            GlassMenuEntry::Item {
+                id: CMD_BG_NEW_FOLDER,
+                label: "新建文件夹".to_string(),
+            },
+            GlassMenuEntry::Separator,
+            GlassMenuEntry::Item {
+                id: CMD_BG_OPEN_DIR,
+                label: "打开独立存储目录".to_string(),
+            },
+            GlassMenuEntry::Item {
+                id: CMD_BG_REFRESH,
+                label: "刷新".to_string(),
+            },
+            GlassMenuEntry::Item {
+                id: CMD_BG_RESET_ORDER,
+                label: "恢复默认排序".to_string(),
+            },
+        ]
+    };
+
+    let cmd = show_glass_context_menu_at_cursor(gfx, material, entries);
+    {
+        let mut st = state.borrow_mut();
+        st.modal_busy = false;
     }
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            state.borrow_mut().modal_busy = false;
-            return;
-        };
-        if item.is_some() {
-            let l_open = to_wide(if is_dir { "进入文件夹" } else { "打开" });
-            let l_reveal = to_wide("在资源管理器中显示");
-            let l_del = to_wide("移至回收站");
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_OPEN as usize, PCWSTR(l_open.as_ptr()));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_ITEM_REVEAL as usize,
-                PCWSTR(l_reveal.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_DELETE as usize, PCWSTR(l_del.as_ptr()));
-        } else {
-            let l1 = to_wide("导入文件...");
-            let l2 = to_wide("导入文件夹...");
-            let l3 = to_wide("新建文件夹");
-            let l4 = to_wide("打开独立存储目录");
-            let l5 = to_wide("刷新");
-            let _ = AppendMenuW(menu, MF_STRING, CMD_BG_ADD_FILES as usize, PCWSTR(l1.as_ptr()));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_BG_ADD_FOLDERS as usize,
-                PCWSTR(l2.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_STRING, CMD_BG_NEW_FOLDER as usize, PCWSTR(l3.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_BG_OPEN_DIR as usize, PCWSTR(l4.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_BG_REFRESH as usize, PCWSTR(l5.as_ptr()));
-        }
-        let _ = SetForegroundWindow(hwnd);
-        let res = TrackPopupMenuEx(
-            menu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        res.0 as u32
-    };
-    state.borrow_mut().modal_busy = false;
+    FG_HOOK_OPENED.with(|c| *c.borrow_mut() = Some(Instant::now()));
+    set_fg_hook_modal(false);
 
     match cmd {
         CMD_ITEM_OPEN => {
             if let Some(idx) = item {
-                state.borrow_mut().activate_entry(idx);
+                let closed_cb = state.borrow_mut().activate_entry(idx);
+                if let Some(cb) = closed_cb {
+                    invoke_fg_event(&cb, FileGridEvent::Closed);
+                }
+            }
+        }
+        CMD_ITEM_RENAME => {
+            let target = item.and_then(|i| state.borrow().entries.get(i).cloned());
+            if let Some(entry) = target {
+                set_fg_hook_modal(true);
+                state.borrow_mut().modal_busy = true;
+                let new_name_opt = prompt_rename_dialog(hwnd, &entry.name, entry.is_dir);
+                if let Some(new_name) = new_name_opt {
+                    let invalid = new_name.is_empty()
+                        || new_name == "."
+                        || new_name == ".."
+                        || new_name.chars().any(|c| {
+                            matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                                || c.is_control()
+                        });
+                    if !invalid {
+                        if let Some(parent) = entry.path.parent() {
+                            let dest = parent.join(&new_name);
+                            if !dest.exists() && fs::rename(&entry.path, &dest).is_ok() {
+                                let order_update = {
+                                    let mut st = state.borrow_mut();
+                                    if let Some(old_s) = entry.path.to_str() {
+                                        st.icons.borrow_mut().invalidate(old_s);
+                                    }
+                                    let dir_key = st.current_dir_key();
+                                    if let Some(list) = st.config.custom_order.get_mut(&dir_key) {
+                                        for item_name in list.iter_mut() {
+                                            if item_name.eq_ignore_ascii_case(&entry.name) {
+                                                *item_name = new_name.clone();
+                                            }
+                                        }
+                                    }
+                                    st.reload_entries();
+                                    st.paint();
+                                    (st.config.custom_order.clone(), Rc::clone(&st.on_event))
+                                };
+                                invoke_fg_event(
+                                    &order_update.1,
+                                    FileGridEvent::OrderChanged(order_update.0),
+                                );
+                            }
+                        }
+                    }
+                }
+                activate_file_grid_foreground(hwnd);
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.modal_busy = false;
+                }
+                FG_HOOK_OPENED.with(|c| *c.borrow_mut() = Some(Instant::now()));
+                set_fg_hook_modal(false);
             }
         }
         CMD_ITEM_REVEAL => {
@@ -906,7 +1208,36 @@ fn run_file_grid_context_menu(state: &Rc<RefCell<FileGridState>>, item: Option<u
             st.reload_entries();
             st.paint();
         }
-        _ => {}
+        CMD_BG_RESET_ORDER => {
+            let order_update = {
+                let mut st = state.borrow_mut();
+                let dir_key = st.current_dir_key();
+                st.config.custom_order.remove(&dir_key);
+                st.reload_entries();
+                st.paint();
+                (st.config.custom_order.clone(), Rc::clone(&st.on_event))
+            };
+            invoke_fg_event(&order_update.1, FileGridEvent::OrderChanged(order_update.0));
+        }
+        _ => {
+            // Re-focus File Grid if menu was dismissed via Esc/right-click inside
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                let mut pt = POINT::default();
+                let mut wr = RECT::default();
+                if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() }
+                {
+                    let inside = pt.x >= wr.left
+                        && pt.x <= wr.right
+                        && pt.y >= wr.top
+                        && pt.y <= wr.bottom;
+                    if inside {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1016,31 +1347,47 @@ unsafe extern "system" fn wnd_proc(
             let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
-        WM_ACTIVATE => {
-            let active = (wparam.0 & 0xFFFF) != 0;
-            if !active {
-                let busy = cloned.try_borrow().map(|s| s.modal_busy).unwrap_or(true);
-                if !busy {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    if let Ok(mut st) = cloned.try_borrow_mut() {
-                        st.hover_item = None;
-                        st.hover_btn = None;
-                        st.surface.release();
-                    }
+        WM_FG_OUTSIDE_CLICK => {
+            let closed_cb = cloned.try_borrow_mut().ok().and_then(|mut st| {
+                if !st.modal_busy && st.dragging_item.is_none() {
+                    Some(st.hide_self())
+                } else {
+                    None
                 }
+            });
+            if let Some(cb) = closed_cb {
+                invoke_fg_event(&cb, FileGridEvent::Closed);
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                if let Ok(mut st) = cloned.try_borrow_mut() {
-                    st.hover_item = None;
-                    st.hover_btn = None;
-                    st.surface.release();
+                let cb = cloned.try_borrow_mut().ok().map(|mut st| st.hide_self());
+                if let Some(cb) = cb {
+                    invoke_fg_event(&cb, FileGridEvent::Closed);
                 }
                 return LRESULT(0);
             }
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if let Ok(mut st) = cloned.try_borrow_mut() {
+                let inv = 96.0 / st.dpi;
+                let dx = x * inv;
+                let dy = y * inv;
+                if st.hit_test_header(dx, dy).is_none() {
+                    if let Some(idx) = st.hit_test_item(dx, dy) {
+                        st.pressed_item = Some(idx);
+                        st.press_pos_dip = (dx, dy);
+                        st.drag_pos_dip = (dx, dy);
+                        st.dragging_item = None;
+                        st.drag_target_slot = None;
+                        SetCapture(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -1051,6 +1398,21 @@ unsafe extern "system" fn wnd_proc(
             let inv = 96.0 / st.dpi;
             let dx = x * inv;
             let dy = y * inv;
+
+            if let Some(pi) = st.pressed_item {
+                let dist = ((dx - st.press_pos_dip.0).powi(2) + (dy - st.press_pos_dip.1).powi(2))
+                    .sqrt();
+                if st.dragging_item.is_none() && dist >= DRAG_THRESHOLD_DIP {
+                    st.dragging_item = Some(pi);
+                }
+            }
+            if st.dragging_item.is_some() {
+                st.drag_pos_dip = (dx, dy);
+                st.drag_target_slot = st.drop_slot_for_point(dx, dy);
+                st.paint();
+                return LRESULT(0);
+            }
+
             let next_btn = st.hit_test_header(dx, dy);
             let next_item = if next_btn.is_some() {
                 None
@@ -1067,6 +1429,41 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let _ = ReleaseCapture();
+
+            let drag_result = {
+                let Ok(mut st) = cloned.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let pressed = st.pressed_item.take();
+                let dragged = st.dragging_item.take();
+                let target = st.drag_target_slot.take();
+                if let Some(from) = dragged {
+                    let order_ev = if let Some(to) = target {
+                        if from != to && from < st.entries.len() && to < st.entries.len() {
+                            let moved = st.entries.remove(from);
+                            st.entries.insert(to, moved);
+                            Some(st.save_current_order())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    st.paint();
+                    Some(order_ev)
+                } else {
+                    let _ = pressed;
+                    None
+                }
+            };
+            if let Some(order_ev) = drag_result {
+                if let Some((order, cb)) = order_ev {
+                    invoke_fg_event(&cb, FileGridEvent::OrderChanged(order));
+                }
+                return LRESULT(0);
+            }
+
             let (btn, item) = {
                 let st = cloned.borrow();
                 let inv = 96.0 / st.dpi;
@@ -1084,15 +1481,30 @@ unsafe extern "system" fn wnd_proc(
                 match btn {
                     HeaderBtn::AddFiles => pick_and_import(&cloned, false),
                     HeaderBtn::AddFolders => pick_and_import(&cloned, true),
+                    HeaderBtn::Close => {
+                        let cb = cloned.try_borrow_mut().ok().map(|mut st| st.hide_self());
+                        if let Some(cb) = cb {
+                            invoke_fg_event(&cb, FileGridEvent::Closed);
+                        }
+                    }
                     other => {
-                        let ev = cloned.borrow_mut().handle_header_click_nonmodal(other);
+                        let ev = cloned
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut st| st.handle_header_click_nonmodal(other));
                         if let Some((scale, cb)) = ev {
-                            (cb.borrow_mut())(FileGridEvent::IconScaleChanged(scale));
+                            invoke_fg_event(&cb, FileGridEvent::IconScaleChanged(scale));
                         }
                     }
                 }
             } else if let Some(idx) = item {
-                cloned.borrow_mut().activate_entry(idx);
+                let closed_cb = cloned
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut st| st.activate_entry(idx));
+                if let Some(cb) = closed_cb {
+                    invoke_fg_event(&cb, FileGridEvent::Closed);
+                }
             }
             return LRESULT(0);
         }
@@ -1121,7 +1533,7 @@ unsafe extern "system" fn wnd_proc(
                 }
             };
             if let Some((scale, cb)) = ev {
-                (cb.borrow_mut())(FileGridEvent::IconScaleChanged(scale));
+                invoke_fg_event(&cb, FileGridEvent::IconScaleChanged(scale));
             }
             return LRESULT(0);
         }

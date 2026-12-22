@@ -82,6 +82,7 @@ pub fn close_active_menu() {
 #[derive(Clone)]
 pub enum GlassMenuEntry {
     Item { id: u32, label: String },
+    DisabledItem { label: String },
     Separator,
 }
 
@@ -109,6 +110,24 @@ pub fn show_glass_context_menu(
     entries: Vec<GlassMenuEntry>,
     dock_screen_rect: RECT,
 ) -> u32 {
+    show_glass_context_menu_impl(gfx, material, entries, Some(dock_screen_rect))
+}
+
+/// Shows a topmost glass popup menu matching the Dock's material, positioned right at the cursor.
+pub fn show_glass_context_menu_at_cursor(
+    gfx: Rc<GraphicsEngine>,
+    material: DockMaterial,
+    entries: Vec<GlassMenuEntry>,
+) -> u32 {
+    show_glass_context_menu_impl(gfx, material, entries, None)
+}
+
+fn show_glass_context_menu_impl(
+    gfx: Rc<GraphicsEngine>,
+    material: DockMaterial,
+    entries: Vec<GlassMenuEntry>,
+    dock_screen_rect: Option<RECT>,
+) -> u32 {
     if entries.is_empty() {
         return 0;
     }
@@ -120,7 +139,7 @@ pub fn show_glass_context_menu(
     let mut y = PAD_DIP + 2.0;
     for e in &entries {
         match e {
-            GlassMenuEntry::Item { .. } => {
+            GlassMenuEntry::Item { .. } | GlassMenuEntry::DisabledItem { .. } => {
                 row_rects.push(Some(D2D_RECT_F {
                     left: PAD_DIP,
                     top: y,
@@ -223,17 +242,37 @@ pub fn show_glass_context_menu(
         let px_h = (st.height_dip * scale).round() as i32;
         let margin = (8.0 * scale).round() as i32;
 
-        // Place menu cleanly above the Dock bar (and strictly topmost in Z-order above the Dock)
-        let gap = (8.0 * scale).round() as i32;
-        let preferred_y = (pt.y - px_h - gap).min(dock_screen_rect.top - px_h - gap);
-        let y_pos = if preferred_y >= work.top + margin {
-            preferred_y
+        let (x_pos, y_pos) = if let Some(bar_rect) = dock_screen_rect {
+            // Place menu cleanly above the Dock bar (and strictly topmost in Z-order above the Dock)
+            let gap = (8.0 * scale).round() as i32;
+            let preferred_y = (pt.y - px_h - gap).min(bar_rect.top - px_h - gap);
+            let y_pos = if preferred_y >= work.top + margin {
+                preferred_y
+            } else {
+                (bar_rect.bottom + gap)
+                    .max(pt.y + gap)
+                    .min((work.bottom - px_h - margin).max(work.top))
+            };
+            let x_pos = (pt.x - px_w / 2)
+                .clamp(work.left + margin, (work.right - px_w - margin).max(work.left));
+            (x_pos, y_pos)
         } else {
-            (dock_screen_rect.bottom + gap)
-                .max(pt.y + gap)
-                .min((work.bottom - px_h - margin).max(work.top))
+            // Place menu cleanly at cursor (flipping left/up if near screen edge)
+            let x_pos = if pt.x + px_w <= work.right - margin {
+                pt.x
+            } else {
+                (pt.x - px_w).max(work.left + margin)
+            };
+            let y_pos = if pt.y + px_h <= work.bottom - margin {
+                pt.y
+            } else {
+                (pt.y - px_h).max(work.top + margin)
+            };
+            (
+                x_pos.clamp(work.left + margin, (work.right - px_w - margin).max(work.left)),
+                y_pos.clamp(work.top + margin, (work.bottom - px_h - margin).max(work.top)),
+            )
         };
-        let x_pos = (pt.x - px_w / 2).clamp(work.left + margin, (work.right - px_w - margin).max(work.left));
         st.origin = POINT { x: x_pos, y: y_pos };
         st.paint();
     }
@@ -375,6 +414,25 @@ impl MenuState {
                         }
                         sep_y += ROW_H_DIP;
                     }
+                    GlassMenuEntry::DisabledItem { label } => {
+                        if let Some(r) = self.row_rects[i] {
+                            if let Some(f) = &fmt {
+                                draw_text(
+                                    &rt,
+                                    label,
+                                    f,
+                                    D2D_RECT_F {
+                                        left: r.left + 10.0,
+                                        top: r.top,
+                                        right: r.right - 8.0,
+                                        bottom: r.bottom,
+                                    },
+                                    rgba(148, 163, 184, 0.48),
+                                );
+                            }
+                        }
+                        sep_y += ROW_H_DIP;
+                    }
                     GlassMenuEntry::Separator => {
                         let ly = sep_y + SEP_H_DIP * 0.5;
                         fill_rounded_rect(
@@ -401,6 +459,9 @@ impl MenuState {
 
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<usize> {
         for (i, rect_opt) in self.row_rects.iter().enumerate() {
+            if matches!(self.entries.get(i), Some(GlassMenuEntry::DisabledItem { .. })) {
+                continue;
+            }
             if let Some(r) = rect_opt {
                 if dip_x >= r.left && dip_x <= r.right && dip_y >= r.top && dip_y <= r.bottom {
                     return Some(i);

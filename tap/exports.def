@@ -1,0 +1,4 @@
+EXPORTS
+    EniuTaskbarHookProc
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

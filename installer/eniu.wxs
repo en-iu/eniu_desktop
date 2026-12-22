@@ -37,6 +37,7 @@
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="eniu">
           <Directory Id="FILEGRIDFOLDER" Name="file_grid" />
+          <Directory Id="DOCKAPPSFOLDER" Name="dock_apps" />
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -52,11 +53,25 @@
               Source="..\target\release\eniu.exe"
               KeyPath="yes" />
       </Component>
+      <Component Id="TaskbarTapDll" Guid="F2B9D6E3-4A81-4C52-8D70-3E9F5A1C8B42" Win64="yes">
+        <File Id="EniuTaskbarTapDll"
+              Name="eniu_taskbar_tap.dll"
+              Source="..\target\release\eniu_taskbar_tap.dll"
+              KeyPath="yes" />
+      </Component>
     </DirectoryRef>
 
-    <!-- Pre-create <install_dir>\file_grid and grant standard Users write permission -->
+    <!-- Pre-create <install_dir>\file_grid and <install_dir>\dock_apps with Users write permission -->
     <DirectoryRef Id="FILEGRIDFOLDER">
       <Component Id="FileGridDirectory" Guid="C8F1A427-6D9E-43B0-8E25-19A7F30C5D82" Win64="yes">
+        <CreateFolder>
+          <util:PermissionEx User="Users" GenericAll="yes" />
+        </CreateFolder>
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DOCKAPPSFOLDER">
+      <Component Id="DockAppsDirectory" Guid="A93E4D12-5B7C-4F60-9A14-8C2E6F3B1D55" Win64="yes">
         <CreateFolder>
           <util:PermissionEx User="Users" GenericAll="yes" />
         </CreateFolder>
@@ -103,7 +118,9 @@
 
     <Feature Id="ProductFeature" Title="eniu" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="TaskbarTapDll" />
       <ComponentRef Id="FileGridDirectory" />
+      <ComponentRef Id="DockAppsDirectory" />
       <ComponentRef Id="StartMenuShortcutComp" />
       <ComponentRef Id="DesktopShortcutComp" />
     </Feature>
